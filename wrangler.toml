@@ -1,0 +1,10 @@
+name = "recalldeck-app"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-01-01"
+
+# PegPay Service Binding (PEGPAY -> pi-gateway). GET /v1/dashboard/price via
+# https://pegpay.internal avoids Cloudflare Error 1042 on pages.dev -> pages.dev calls.
+# When unbound or unreachable, quotes fall back honestly to rateSource "reference".
+[[services]]
+binding = "PEGPAY"
+service = "pi-gateway"

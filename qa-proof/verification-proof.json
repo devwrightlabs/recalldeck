@@ -1,0 +1,134 @@
+{
+  "verifiedAt": "2026-12-26T17:27:14.540Z",
+  "results": [
+    {
+      "viewport": "390x844",
+      "consoleErrors": [],
+      "pageErrors": [],
+      "landing": {
+        "overflowPx": 0,
+        "signInWithPiButtonCount": 1,
+        "emailOrPasswordInputCount": 0,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0
+      },
+      "dashboard": {
+        "overflowPx": 0,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0
+      },
+      "studyFlow": {
+        "overflowPx": 0,
+        "reviewedIncremented": true,
+        "notesToDeckDetected6": true,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0
+      },
+      "piUtility": {
+        "overflowPx": 0,
+        "examPackPiPrice": "35.40 Pi",
+        "dollarPriceMatches": 0,
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0,
+        "utilityCopy": {
+          "studySquadOrSponsor": true,
+          "examPack": true,
+          "termPass": true,
+          "masteryCertificates": true,
+          "nonCustodialDirectPiCheckout": true,
+          "escrow": false,
+          "yieldOrResale": false,
+          "storedValue": false
+        }
+      },
+      "checkoutModal": {
+        "overflowPx": 0,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0,
+        "nonCustodialPiCheckout": true,
+        "buttons": [
+          "Pay 35.41 Pi"
+        ]
+      },
+      "support": {
+        "overflowPx": 0,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0
+      }
+    },
+    {
+      "viewport": "375x812",
+      "consoleErrors": [],
+      "pageErrors": [],
+      "landing": {
+        "overflowPx": 0,
+        "signInWithPiButtonCount": 1,
+        "emailOrPasswordInputCount": 0,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0
+      },
+      "dashboard": {
+        "overflowPx": 0,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0
+      },
+      "studyFlow": {
+        "overflowPx": 0,
+        "reviewedIncremented": true,
+        "notesToDeckDetected6": true,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0
+      },
+      "piUtility": {
+        "overflowPx": 0,
+        "examPackPiPrice": "35.40 Pi",
+        "dollarPriceMatches": 0,
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0,
+        "utilityCopy": {
+          "studySquadOrSponsor": true,
+          "examPack": true,
+          "termPass": true,
+          "masteryCertificates": true,
+          "nonCustodialDirectPiCheckout": true,
+          "escrow": false,
+          "yieldOrResale": false,
+          "storedValue": false
+        }
+      },
+      "checkoutModal": {
+        "overflowPx": 0,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0,
+        "nonCustodialPiCheckout": true,
+        "buttons": [
+          "Pay 35.41 Pi"
+        ]
+      },
+      "support": {
+        "overflowPx": 0,
+        "tapViolations": [],
+        "piGlyphCount": 0,
+        "dollarPriceCount": 0
+      }
+    }
+  ],
+  "deployed": false,
+  "checks": {
+    "npx tsc --noEmit": "pass",
+    "node --check pages/_worker.js": "pass",
+    "npm test": "pass (11 tests)",
+    "npm run build": "pass",
+    "playwright": "vite preview, 390x844 and 375x812"
+  },
+  "sourcePiGlyphFiles": []
+}
