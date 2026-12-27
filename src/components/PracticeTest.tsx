@@ -11,6 +11,7 @@ import {
 
 interface PracticeTestProps {
   deck: Deck;
+  /** Returns the number of cards rescheduled, or -1 when the change could not be saved. */
   onApplyMisses: (deckId: string, missedCardIds: string[]) => number;
   onExit: () => void;
 }
@@ -101,9 +102,17 @@ export function PracticeTest({ deck, onApplyMisses, onExit }: PracticeTestProps)
                   Send missed cards to FSRS review
                 </button>
               ) : (
+                <>
+                {fedBack !== null && fedBack < 0 ? (
+                  <p className="text-xs font-semibold text-rose-700" role="alert" data-testid="practice-fed-back-failed">
+                    Missed cards were not rescheduled because they could not be saved on this device.
+                  </p>
+                ) : (
                 <p className="text-xs font-semibold text-emerald-700" role="status" data-testid="practice-fed-back">
                   {fedBack} missed card{fedBack === 1 ? '' : 's'} scheduled for review now.
                 </p>
+                )}
+                </>
               )}
             </div>
           ) : (

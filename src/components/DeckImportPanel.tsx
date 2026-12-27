@@ -3,7 +3,8 @@ import { FileUp, Upload } from 'lucide-react';
 import { IMPORT_MAX_CHARS, parseDeckImport, type ImportResult } from '../lib/deckImport';
 
 interface DeckImportPanelProps {
-  onImport: (title: string, subject: string, cards: { front: string; back: string }[]) => void;
+  /** Return false when the deck could not be saved; the pasted text is then kept for a retry. */
+  onImport: (title: string, subject: string, cards: { front: string; back: string }[]) => boolean | void;
 }
 
 export function DeckImportPanel({ onImport }: DeckImportPanelProps) {
@@ -109,7 +110,7 @@ export function DeckImportPanel({ onImport }: DeckImportPanelProps) {
         data-testid="import-submit"
         onClick={() => {
           if (!preview || !preview.ok) return;
-          onImport(title || 'Imported deck', subject, preview.cards);
+          if (onImport(title || 'Imported deck', subject, preview.cards) === false) return;
           setText('');
           setPreview(null);
           setTitle('');
