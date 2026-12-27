@@ -16,6 +16,7 @@ const KEYS = {
   STUDY_LOG: 'recalldeck_study_log_v1',
   LEGACY_OWNER: 'recalldeck_legacy_owner_v1',
   LEGACY_SETTLED: 'recalldeck_legacy_settled_v1',
+  LEGACY_MERGE_PROGRESS: 'recalldeck_legacy_merge_progress_v1',
   LEGACY_CLAIM_DISMISSED: 'recalldeck_legacy_claim_dismissed_v1',
   FEEDBACK: 'recalldeck_feedback_v1',
 };
@@ -185,11 +186,12 @@ function legacySettled(): boolean {
   }
 }
 
-function markLegacySettled(scope: string): void {
+function markLegacySettled(scope: string): boolean {
   try {
     localStorage.setItem(KEYS.LEGACY_SETTLED, scope);
+    return true;
   } catch {
-    // ignore
+    return false;
   }
 }
 
@@ -268,66 +270,287 @@ function unionPending(a: PendingPaymentUnlock[], b: PendingPaymentUnlock[]): Pen
   return Array.from(byTx.values());
 }
 
+type LegacyPart = 'decks' | 'entitlements' | 'studyLog' | 'pending';
+const LEGACY_PARTS: LegacyPart[] = ['decks', 'entitlements', 'studyLog', 'pending'];
+
+interface LegacyMergeProgress {
+  scope: string;
+  done: LegacyPart[];
+  /** Exact JSON written to each scoped key by the merge, used to tell whether the user changed it since. */
+  written: Partial<Record<LegacyPart, string>>;
+}
+
+function legacyProgressKey(scope: string): string {
+  return `${KEYS.LEGACY_MERGE_PROGRESS}::${scope}`;
+}
+
+function readLegacyProgress(scope: string): LegacyMergeProgress {
+  const empty: LegacyMergeProgress = { scope, done: [], written: {} };
+  try {
+    const raw = localStorage.getItem(legacyProgressKey(scope));
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<LegacyMergeProgress> | null;
+    if (!parsed || parsed.scope !== scope) return empty;
+    return {
+      scope,
+      done: Array.isArray(parsed.done) ? parsed.done.filter((p): p is LegacyPart => LEGACY_PARTS.includes(p as LegacyPart)) : [],
+      written: parsed.written && typeof parsed.written === 'object' ? parsed.written : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function writeLegacyProgress(progress: LegacyMergeProgress): boolean {
+  try {
+    localStorage.setItem(legacyProgressKey(progress.scope), JSON.stringify(progress));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearLegacyProgress(scope: string): void {
+  try {
+    localStorage.removeItem(legacyProgressKey(scope));
+  } catch {
+    // ignore
+  }
+}
+
+function readRawSafe(key: string): { ok: true; raw: string | null } | { ok: false } {
+  try {
+    return { ok: true, raw: localStorage.getItem(key) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function parseJsonSafe(raw: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(raw) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+type PartOutcome =
+  | { status: 'done'; written?: string }
+  | { status: 'skip' } // nothing legacy to merge for this part
+  | { status: 'failed' };
+
+/**
+ * Merge one legacy part into the owner's scoped key.
+ * `priorWritten` is the JSON a previous partial attempt wrote for this part, if recorded.
+ */
+function mergeLegacyPart(part: LegacyPart, user: UserScopeInput, priorWritten: string | undefined): PartOutcome {
+  if (part === 'decks') {
+    const legacy = readRawSafe(KEYS.DECKS);
+    if (!legacy.ok) return { status: 'failed' };
+    if (!legacy.raw) return { status: 'skip' };
+    const legacyParsed = parseJsonSafe(legacy.raw);
+    if (!legacyParsed.ok || !Array.isArray(legacyParsed.value)) return { status: 'skip' }; // unreadable legacy: nothing usable
+    const legacyDecks = legacyParsed.value as Deck[];
+    const scopedKeyName = scopedKey(KEYS.DECKS, user);
+    const scoped = readRawSafe(scopedKeyName);
+    if (!scoped.ok) return { status: 'failed' };
+    let existing: Deck[] | null = null;
+    if (scoped.raw) {
+      const parsed = parseJsonSafe(scoped.raw);
+      if (!parsed.ok || !Array.isArray(parsed.value)) return { status: 'failed' }; // unreadable scoped data: never overwrite
+      existing = parsed.value as Deck[];
+    }
+    let next: Deck[];
+    if (!existing) {
+      next = legacyDecks;
+    } else if (priorWritten !== undefined && scoped.raw !== priorWritten) {
+      // The user changed their decks after the earlier partial merge: keep their edits and
+      // deletions, and only add legacy decks that are not already present.
+      // The earlier attempt already merged every legacy deck, so anything missing now was
+      // deleted by the user. Keep the user's current decks exactly as they are.
+      next = existing;
+    } else {
+      next = mergeLegacyDecks(existing, legacyDecks);
+    }
+    const json = JSON.stringify(next);
+    if (scoped.raw === json) return { status: 'done', written: json };
+    if (!saveDecks(next, user)) return { status: 'failed' };
+    return { status: 'done', written: json };
+  }
+
+  if (part === 'entitlements') {
+    const legacy = readRawSafe(KEYS.ENTITLEMENTS);
+    if (!legacy.ok) return { status: 'failed' };
+    if (!legacy.raw) return { status: 'skip' };
+    const legacyParsed = parseJsonSafe(legacy.raw);
+    if (!legacyParsed.ok || !legacyParsed.value || typeof legacyParsed.value !== 'object') return { status: 'skip' };
+    let legacyEnt: UserEntitlements;
+    try {
+      legacyEnt = parseEntitlementsRaw(legacy.raw);
+    } catch {
+      return { status: 'skip' };
+    }
+    const scoped = readRawSafe(scopedKey(KEYS.ENTITLEMENTS, user));
+    if (!scoped.ok) return { status: 'failed' };
+    let next = legacyEnt;
+    if (scoped.raw) {
+      const parsed = parseJsonSafe(scoped.raw);
+      if (!parsed.ok) return { status: 'failed' }; // unreadable scoped entitlements: never overwrite
+      try {
+        next = mergeLegacyEntitlements(parseEntitlementsRaw(scoped.raw), legacyEnt);
+      } catch {
+        return { status: 'failed' };
+      }
+    }
+    const json = JSON.stringify(next);
+    if (scoped.raw === json) return { status: 'done', written: json };
+    if (!saveEntitlements(next, user)) return { status: 'failed' };
+    return { status: 'done', written: json };
+  }
+
+  if (part === 'studyLog') {
+    const legacy = readRawSafe(KEYS.STUDY_LOG);
+    if (!legacy.ok) return { status: 'failed' };
+    if (!legacy.raw) return { status: 'skip' };
+    const legacyParsed = parseJsonSafe(legacy.raw);
+    if (!legacyParsed.ok || !legacyParsed.value || typeof legacyParsed.value !== 'object' || Array.isArray(legacyParsed.value)) {
+      return { status: 'skip' };
+    }
+    const legacyLog = legacyParsed.value as StudyLogMap;
+    const scoped = readRawSafe(scopedKey(KEYS.STUDY_LOG, user));
+    if (!scoped.ok) return { status: 'failed' };
+    let next = legacyLog;
+    if (scoped.raw) {
+      const parsed = parseJsonSafe(scoped.raw);
+      if (parsed.ok && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)) {
+        next = mergeLegacyStudyLog(parsed.value as StudyLogMap, legacyLog);
+      }
+    }
+    const json = JSON.stringify(next);
+    if (scoped.raw === json) return { status: 'done', written: json };
+    if (!saveStudyLog(next, user)) return { status: 'failed' };
+    return { status: 'done', written: json };
+  }
+
+  // pending
+  const legacyPending = readLegacyPending();
+  if (!legacyPending.length) return { status: 'skip' };
+  const key = scopedKey(KEYS.PENDING_UNLOCKS, user);
+  const scopedPending = [...readPendingFrom(safeLocal(), key), ...readPendingFrom(safeSession(), key)];
+  const next = unionPending(scopedPending, legacyPending);
+  const res = savePendingPaymentUnlocks(next, user);
+  if (!res.localOk) return { status: 'failed' };
+  return { status: 'done', written: JSON.stringify(next) };
+}
+
+
+
+function legacyKeysForPart(part: LegacyPart): string[] {
+  if (part === 'decks') return [KEYS.DECKS];
+  if (part === 'entitlements') return [KEYS.ENTITLEMENTS];
+  if (part === 'studyLog') return [KEYS.STUDY_LOG];
+  return [KEYS.PENDING_UNLOCKS];
+}
+
+/**
+ * Remove the unscoped legacy copy of one part that was already merged. Removing frees space,
+ * so it works even when storage is full. Returns true when no legacy copy of the part remains.
+ */
+function retireLegacyPart(part: LegacyPart): boolean {
+  let gone = true;
+  for (const key of legacyKeysForPart(part)) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // checked below
+    }
+    const left = readRawSafe(key);
+    if (!left.ok || left.raw) gone = false;
+    if (part === 'pending') {
+      const ss = safeSession();
+      try {
+        ss?.removeItem(key);
+      } catch {
+        // checked below
+      }
+      try {
+        if (ss?.getItem(key)) gone = false;
+      } catch {
+        gone = false;
+      }
+    }
+  }
+  return gone;
+}
+
+/**
+ * Merge legacy data into the signed-in user's scoped keys, part by part.
+ * Each part is recorded as done only after its own write succeeds. Parts that failed are
+ * retried on the next load; parts already done are not merged again, so a retry never
+ * duplicates data or brings back items the user deleted after a partial merge.
+ * Returns true only when every part is done (the caller then marks the legacy data settled).
+ */
+function mergeLegacyPartsWithProgress(scope: string, user: UserScopeInput): boolean {
+  const progress = readLegacyProgress(scope);
+  const completedNow: LegacyPart[] = [];
+  let allDone = true;
+  let progressPersisted = true;
+  for (const part of LEGACY_PARTS) {
+    if (progress.done.includes(part)) continue;
+    const outcome = mergeLegacyPart(part, user, progress.written[part]);
+    if (outcome.status === 'failed') {
+      allDone = false;
+      continue;
+    }
+    progress.done.push(part);
+    completedNow.push(part);
+    if (outcome.status === 'done' && outcome.written !== undefined) progress.written[part] = outcome.written;
+    progressPersisted = writeLegacyProgress(progress);
+  }
+  const everyPartDone = LEGACY_PARTS.every((p) => progress.done.includes(p));
+  if (!progressPersisted && completedNow.length > 0) {
+    // A later part may have failed to record progress; try once more with the full picture.
+    progressPersisted = writeLegacyProgress(progress);
+  }
+  if (!progressPersisted && completedNow.length > 0) {
+    // The progress record could not be stored (for example storage is full). Retire the legacy
+    // copies of the parts merged in this attempt, so a later retry cannot merge them again and
+    // bring back items the user deleted. Parts finished in earlier attempts were recorded then.
+    let retiredAll = true;
+    for (const part of completedNow) if (!retireLegacyPart(part)) retiredAll = false;
+    return allDone && everyPartDone && retiredAll;
+  }
+  return allDone && everyPartDone;
+}
+
+
+/** True when an earlier partial merge already finished this part for this user. */
+function legacyPartAlreadyMerged(user: UserScopeInput, part: LegacyPart): boolean {
+  const scope = getUserStorageScope(user);
+  if (!scope) return false;
+  return readLegacyProgress(scope).done.includes(part);
+}
+
+/** Record that a fallback path merged this part, so a later retry does not merge it again. */
+function noteLegacyPartMerged(user: UserScopeInput, part: LegacyPart): void {
+  const scope = getUserStorageScope(user);
+  if (!scope) return;
+  const progress = readLegacyProgress(scope);
+  if (!progress.done.includes(part)) progress.done.push(part);
+  if (!writeLegacyProgress(progress)) retireLegacyPart(part);
+}
+
 /**
  * For the recorded legacy owner: merge legacy data into whatever is already in the
- * owner's scoped keys (including auto-written starter data), once.
+ * owner's scoped keys (including auto-written starter data), once. The legacy data is
+ * marked settled only after every part has been written successfully; otherwise the
+ * unfinished parts are retried on the next load.
  */
 function settleLegacyForOwner(user: UserScopeInput): void {
   const scope = getUserStorageScope(user);
   if (!scope || !canInheritLegacyUnscopedData(user)) return;
-
-  const scopedDecksRaw = (() => {
-    try {
-      return localStorage.getItem(scopedKey(KEYS.DECKS, user));
-    } catch {
-      return null;
-    }
-  })();
-  const legacyDecks = readLegacyJson<Deck[]>(KEYS.DECKS);
-  if (Array.isArray(legacyDecks)) {
-    let existing: Deck[] | null = null;
-    if (scopedDecksRaw) {
-      try {
-        const parsed = JSON.parse(scopedDecksRaw) as Deck[];
-        if (Array.isArray(parsed)) existing = parsed;
-      } catch {
-        existing = null;
-      }
-    }
-    if (scopedDecksRaw && existing === null) return; // unreadable scoped data: never overwrite
-    saveDecks(existing ? mergeLegacyDecks(existing, legacyDecks) : legacyDecks, user);
-  }
-
-  let legacyEntRaw: string | null = null;
-  try {
-    legacyEntRaw = localStorage.getItem(KEYS.ENTITLEMENTS);
-  } catch {
-    legacyEntRaw = null;
-  }
-  if (legacyEntRaw) {
-    try {
-      const legacyEnt = parseEntitlementsRaw(legacyEntRaw);
-      const scopedRaw = localStorage.getItem(scopedKey(KEYS.ENTITLEMENTS, user));
-      saveEntitlements(scopedRaw ? mergeLegacyEntitlements(parseEntitlementsRaw(scopedRaw), legacyEnt) : legacyEnt, user);
-    } catch {
-      // ignore
-    }
-  }
-
-  const legacyLog = readLegacyJson<StudyLogMap>(KEYS.STUDY_LOG);
-  if (legacyLog && typeof legacyLog === 'object') {
-    const scopedLog = readLegacyJson<StudyLogMap>(scopedKey(KEYS.STUDY_LOG, user));
-    saveStudyLog(scopedLog && typeof scopedLog === 'object' ? mergeLegacyStudyLog(scopedLog, legacyLog) : legacyLog, user);
-  }
-
-  const legacyPending = readLegacyPending();
-  if (legacyPending.length) {
-    const key = scopedKey(KEYS.PENDING_UNLOCKS, user);
-    const scopedPending = [...readPendingFrom(safeLocal(), key), ...readPendingFrom(safeSession(), key)];
-    savePendingPaymentUnlocks(unionPending(scopedPending, legacyPending), user);
-  }
-
-  markLegacySettled(scope);
+  if (!mergeLegacyPartsWithProgress(scope, user)) return;
+  if (markLegacySettled(scope)) clearLegacyProgress(scope);
 }
 
 /** True when unowned legacy data from before the update is waiting and this signed-in user may claim it. */
@@ -396,27 +619,64 @@ export function claimLegacyData(user: UserScopeInput): LegacyClaimResult {
   const legacyLog = readLegacyJson<StudyLogMap>(KEYS.STUDY_LOG);
   const legacyPending = readLegacyPending();
 
-  const decks = Array.isArray(legacyDecks) ? mergeLegacyDecks(current.decks, legacyDecks) : current.decks;
-  let entitlements = current.entitlements;
-  if (legacyEntRaw) {
-    try {
-      entitlements = mergeLegacyEntitlements(current.entitlements, parseEntitlementsRaw(legacyEntRaw));
-    } catch {
-      // ignore unreadable legacy entitlements
-    }
-  }
-  const studyLog =
-    legacyLog && typeof legacyLog === 'object' ? mergeLegacyStudyLog(current.studyLog, legacyLog) : current.studyLog;
-  const pendingUnlocks = unionPending(current.pendingUnlocks, legacyPending);
+  const progress = readLegacyProgress(scope);
+  const completedNow: LegacyPart[] = [];
+  let progressPersisted = true;
+  let failed = false;
 
-  const okDecks = saveDecks(decks, user);
-  const okEnt = saveEntitlements(entitlements, user);
-  const okLog = saveStudyLog(studyLog, user);
-  const pend = legacyPending.length ? savePendingPaymentUnlocks(pendingUnlocks, user) : { localOk: true, sessionOk: true };
-  if (!okDecks || !okEnt || !okLog || !(pend.localOk || pend.sessionOk)) {
+  const recordDone = (part: LegacyPart) => {
+    if (!progress.done.includes(part)) progress.done.push(part);
+    completedNow.push(part);
+    progressPersisted = writeLegacyProgress(progress);
+  };
+
+  let decks = current.decks;
+  if (!progress.done.includes('decks')) {
+    decks = Array.isArray(legacyDecks) ? mergeLegacyDecks(current.decks, legacyDecks) : current.decks;
+    if (saveDecks(decks, user)) recordDone('decks');
+    else failed = true;
+  }
+
+  let entitlements = current.entitlements;
+  if (!progress.done.includes('entitlements')) {
+    if (legacyEntRaw) {
+      try {
+        entitlements = mergeLegacyEntitlements(current.entitlements, parseEntitlementsRaw(legacyEntRaw));
+      } catch {
+        // ignore unreadable legacy entitlements
+      }
+    }
+    if (saveEntitlements(entitlements, user)) recordDone('entitlements');
+    else failed = true;
+  }
+
+  let studyLog = current.studyLog;
+  if (!progress.done.includes('studyLog')) {
+    studyLog =
+      legacyLog && typeof legacyLog === 'object' ? mergeLegacyStudyLog(current.studyLog, legacyLog) : current.studyLog;
+    if (saveStudyLog(studyLog, user)) recordDone('studyLog');
+    else failed = true;
+  }
+
+  let pendingUnlocks = current.pendingUnlocks;
+  if (!progress.done.includes('pending')) {
+    pendingUnlocks = unionPending(current.pendingUnlocks, legacyPending);
+    const pend = legacyPending.length ? savePendingPaymentUnlocks(pendingUnlocks, user) : { localOk: true, sessionOk: true };
+    if (pend.localOk || pend.sessionOk) recordDone('pending');
+    else failed = true;
+  }
+
+  if (!progressPersisted && completedNow.length > 0) progressPersisted = writeLegacyProgress(progress);
+  if (!progressPersisted && completedNow.length > 0) {
+    // Progress could not be stored: retire the legacy copies of parts merged now so a retry
+    // cannot merge them again and bring back items the user deleted.
+    for (const part of completedNow) if (!retireLegacyPart(part)) failed = true;
+  }
+
+  if (failed || !LEGACY_PARTS.every((p) => progress.done.includes(p))) {
     return {
       ok: false,
-      ...current,
+      ...snapshot(),
       error:
         'Could not save the earlier data on this device. Storage may be full. The earlier data is still kept separately.',
     };
@@ -752,13 +1012,13 @@ export function loadDecks(user?: UserScopeInput): Deck[] {
   }
 
   // If this user has no scoped decks yet, inherit legacy unscoped decks ONLY if this exact user owned them.
-  if (!raw && user && canInheritLegacyUnscopedData(user)) {
+  if (!raw && user && canInheritLegacyUnscopedData(user) && !legacyPartAlreadyMerged(user, 'decks')) {
     try {
       const legacyRaw = localStorage.getItem(KEYS.DECKS);
       if (legacyRaw) {
         const parsed = JSON.parse(legacyRaw) as Deck[];
         if (Array.isArray(parsed)) {
-          saveDecks(parsed, user);
+          if (saveDecks(parsed, user)) noteLegacyPartMerged(user, 'decks');
           return parsed;
         }
       }
@@ -831,12 +1091,12 @@ export function loadEntitlements(user?: UserScopeInput): UserEntitlements {
     // ignore
   }
 
-  if (user && canInheritLegacyUnscopedData(user)) {
+  if (user && canInheritLegacyUnscopedData(user) && !legacyPartAlreadyMerged(user, 'entitlements')) {
     try {
       const legacyRaw = localStorage.getItem(KEYS.ENTITLEMENTS);
       if (legacyRaw) {
         const migrated = parseEntitlementsRaw(legacyRaw);
-        saveEntitlements(migrated, user);
+        if (saveEntitlements(migrated, user)) noteLegacyPartMerged(user, 'entitlements');
         return migrated;
       }
     } catch {
@@ -915,11 +1175,16 @@ export function loadPendingPaymentUnlocks(user?: UserScopeInput): PendingPayment
   const ss = getSessionStorage();
   const combined = [...readPendingFrom(ls, key), ...readPendingFrom(ss, key)];
 
-  if (combined.length === 0 && user && canInheritLegacyUnscopedData(user)) {
+  if (
+    combined.length === 0 &&
+    user &&
+    canInheritLegacyUnscopedData(user) &&
+    !legacyPartAlreadyMerged(user, 'pending')
+  ) {
     const legacy = [...readPendingFrom(ls, KEYS.PENDING_UNLOCKS), ...readPendingFrom(ss, KEYS.PENDING_UNLOCKS)];
     if (legacy.length > 0) {
       combined.push(...legacy);
-      savePendingPaymentUnlocks(legacy, user);
+      if (savePendingPaymentUnlocks(legacy, user).localOk) noteLegacyPartMerged(user, 'pending');
     }
   }
 
@@ -978,12 +1243,12 @@ export function loadStudyLog(user?: UserScopeInput): StudyLogMap {
     // ignore
   }
 
-  if (user && canInheritLegacyUnscopedData(user)) {
+  if (user && canInheritLegacyUnscopedData(user) && !legacyPartAlreadyMerged(user, 'studyLog')) {
     try {
       const legacyRaw = localStorage.getItem(KEYS.STUDY_LOG);
       if (legacyRaw) {
         const parsed = JSON.parse(legacyRaw) as StudyLogMap;
-        saveStudyLog(parsed, user);
+        if (saveStudyLog(parsed, user)) noteLegacyPartMerged(user, 'studyLog');
         return parsed;
       }
     } catch {

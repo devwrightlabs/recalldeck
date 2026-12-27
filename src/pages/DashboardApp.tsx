@@ -635,7 +635,7 @@ export function DashboardApp({
           >
             <p className="font-bold">Study data from before the update is saved on this device</p>
             <p className="text-sky-900">
-              It was left signed out, so it is kept separate and has not been added to any account. If it is yours, add it to this account. It will be merged with what you already have.
+              It was left signed out, so it is kept separate and has not been added to any account. It may belong to someone else who used this device. If it is yours, add it to this account. It will be merged with what you already have.
             </p>
             {legacyClaimNotice && <p className="font-semibold text-rose-800">{legacyClaimNotice}</p>}
             <div className="flex gap-2">
