@@ -15,6 +15,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Share2,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -45,8 +46,10 @@ import {
   saveStudyLog,
   todayKey,
 } from '../lib/storage';
+import { shareMasteryCertificate } from '../lib/certificateShare';
 import type {
   Deck,
+  MasteryCertificate,
   Flashcard,
   PegPaySku,
   PiUserSession,
@@ -210,6 +213,28 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     setDecks((prev) => [imported, ...prev]);
     setSquadInput('');
     showToast(`Joined Study Squad ${code} — 4 cards ready!`);
+  };
+
+
+  const [shareFeedback, setShareFeedback] = useState<Record<string, 'Shared' | 'Copied'>>({});
+
+  const handleShareCertificate = async (cert: MasteryCertificate) => {
+    const outcome = await shareMasteryCertificate(cert);
+    if (outcome === 'cancelled') return;
+    if (outcome === 'shared' || outcome === 'copied') {
+      const label = outcome === 'shared' ? 'Shared' : 'Copied';
+      setShareFeedback((prev) => ({ ...prev, [cert.id]: label }));
+      showToast(label);
+      window.setTimeout(() => {
+        setShareFeedback((prev) => {
+          const next = { ...prev };
+          delete next[cert.id];
+          return next;
+        });
+      }, 1800);
+      return;
+    }
+    showToast('Could not share this certificate. Use Copy Proof instead.');
   };
 
   const handleCopy = (key: string, text: string, label: string) => {
@@ -932,10 +957,20 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                               <p className="text-xs text-slate-600">
                                 {cert.learnerHandle} · {cert.cardCount} cards · {cert.streakDays}d streak
                               </p>
-                              <div className="flex items-center justify-between gap-2 pt-1">
-                                <code className="text-xs font-mono font-bold text-indigo-800 truncate">
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <code className="min-w-0 flex-1 text-xs font-mono font-bold text-indigo-800 truncate">
                                   {cert.digest}
                                 </code>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleShareCertificate(cert)}
+                                  aria-label={'Share Pi-Verified Mastery Certificate for ' + cert.deckTitle}
+                                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-xl bg-emerald-700 px-2.5 text-xs font-semibold text-white shrink-0"
+                                >
+                                  <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  {shareFeedback[cert.id] ?? 'Share'}
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => handleCopy(cert.id, cert.digest, 'proof digest')}
@@ -943,6 +978,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                                 >
                                   Copy Proof
                                 </button>
+                                </div>
                               </div>
                             </div>
                           ))}
