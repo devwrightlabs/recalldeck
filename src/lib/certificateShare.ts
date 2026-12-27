@@ -40,9 +40,14 @@ export async function shareMasteryCertificate(
   deps: CertificateShareDeps = {},
 ): Promise<CertificateShareOutcome> {
   const text = buildCertificateShareText(cert);
+  // Native share sheets append data.url, so drop the trailing URL from data.text
+  // to avoid showing the link twice. Clipboard fallback keeps the full text.
+  const shareText = text.endsWith('\n' + CERTIFICATE_SHARE_URL)
+    ? text.slice(0, -(CERTIFICATE_SHARE_URL.length + 1))
+    : text;
   const data: ShareData = {
     title: 'Pi-Verified Mastery Certificate',
-    text,
+    text: shareText,
     url: CERTIFICATE_SHARE_URL,
   };
 
