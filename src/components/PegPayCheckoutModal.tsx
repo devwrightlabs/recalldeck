@@ -1,5 +1,10 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Clock, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, RefreshCw, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import {
+  CHECKOUT_UNAVAILABLE_MESSAGE,
+  getCheckoutMode,
+  runCheckoutAttempt,
+} from '../lib/checkoutPolicy';
 import { formatPiAmount, isQuoteExpired, PEGPAY_ITEMS } from '../lib/pegpay';
 import type { LiveQuote, PegPaySku } from '../lib/types';
 
@@ -42,6 +47,9 @@ export function PegPayCheckoutModal({
   onClose,
 }: PegPayCheckoutModalProps) {
   const item = PEGPAY_ITEMS[sku];
+  const checkoutMode = getCheckoutMode();
+  const checkoutDisabled = checkoutMode === 'disabled';
+
   const [now, setNow] = useState(() => Date.now());
   const [status, setStatus] = useState<'idle' | 'submitting' | 'refreshing' | 'error' | 'success'>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -70,54 +78,32 @@ export function PegPayCheckoutModal({
   };
 
   const handleConfirm = () => {
-    if (expired || status === 'submitting') return;
-    setStatus('submitting');
+    if (status === 'submitting') return;
     setErrorMsg(null);
 
-    const memo = contextLabel ? `RecallDeck: ${item.title} (${contextLabel})` : `RecallDeck: ${item.title}`;
-    const piAmount = Number(quote.piTotal);
+    const outcome = runCheckoutAttempt({
+      sku,
+      piTotal: quote.piTotal,
+      expired,
+      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
+      piSdk: typeof window !== 'undefined' ? window.Pi : null,
+      onComplete,
+    });
 
-    if (typeof navigator !== 'undefined' && /PiBrowser/i.test(navigator.userAgent) && typeof window !== 'undefined' && window.Pi && typeof window.Pi.createPayment === 'function') {
-      try {
-        window.Pi.createPayment(
-          {
-            amount: piAmount,
-            memo,
-            metadata: { app: 'recalldeck', sku, contextLabel: contextLabel ?? '' },
-          },
-          {
-            onReadyForServerApproval: () => {
-              // Non-custodial server approval hook
-            },
-            onReadyForServerCompletion: (_paymentId, txid) => {
-              const ref = txid || `pi-tx-${Date.now().toString(36).toUpperCase()}`;
-              setTxRef(ref);
-              setStatus('success');
-              onComplete({ sku, piTotal: quote.piTotal, piTxRef: ref });
-            },
-            onCancel: () => {
-              setStatus('idle');
-              setErrorMsg('Payment canceled in Pi Wallet.');
-            },
-            onError: (err) => {
-              setStatus('error');
-              setErrorMsg(err?.message || 'Pi Wallet could not complete the payment.');
-            },
-          },
-        );
-        return;
-      } catch {
-        // Fall through to preview confirmation if Pi SDK isn't initialized outside Pi Browser
-      }
+    if (outcome.status === 'blocked') {
+      setStatus('error');
+      setErrorMsg(outcome.message);
+      return;
     }
 
-    // Outside Pi Browser: clean non-custodial preview completion so testers can verify unlocked flows
-    window.setTimeout(() => {
-      const ref = `RD-PI-${Date.now().toString(36).toUpperCase().slice(-6)}`;
-      setTxRef(ref);
-      setStatus('success');
-      onComplete({ sku, piTotal: quote.piTotal, piTxRef: ref });
-    }, 500);
+    if (outcome.status === 'expired') {
+      setStatus('idle');
+      setErrorMsg(outcome.message);
+      return;
+    }
+
+    setTxRef(outcome.piTxRef);
+    setStatus('success');
   };
 
   return (
@@ -185,23 +171,51 @@ export function PegPayCheckoutModal({
           </div>
         )}
 
-        {status === 'success' ? (
-          <div className="mt-4 rounded-2xl bg-emerald-50 border border-emerald-200 p-4 text-center">
-            <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
-            <p className="mt-2 font-bold text-emerald-900">Unlocked with Pi</p>
-            <p className="mt-0.5 text-xs text-emerald-800">
-              Ref: <span className="font-mono font-semibold">{txRef}</span>
+        {checkoutDisabled ? (
+          <div
+            role="status"
+            data-testid="checkout-unavailable-notice"
+            className="mt-4 space-y-3"
+          >
+            <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-950 flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+              <div className="space-y-1">
+                <p className="font-bold text-amber-950">Purchases are currently unavailable</p>
+                <p className="text-amber-900">{CHECKOUT_UNAVAILABLE_MESSAGE}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-full min-h-[48px] rounded-xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white hover:bg-slate-800"
+            >
+              Close
+            </button>
+            <p className="text-center text-xs text-slate-500">
+              Powered by PegPay · Non-custodial · One-time pass, never auto-renews
+            </p>
+          </div>
+        ) : status === 'success' ? (
+          <div className="mt-4 rounded-2xl bg-amber-50 border border-amber-200 p-4 text-center">
+            <CheckCircle2 className="w-8 h-8 text-amber-600 mx-auto" />
+            <p className="mt-2 font-bold text-amber-950">Local Dev Simulated Unlock</p>
+            <p className="mt-0.5 text-xs text-amber-900">
+              No real Pi payment was sent. Dev Sim Ref:{' '}
+              <span className="font-mono font-semibold">{txRef}</span>
             </p>
             <button
               type="button"
               onClick={onClose}
-              className="mt-3 w-full min-h-[44px] rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700"
+              className="mt-3 w-full min-h-[44px] rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700"
             >
               Done
             </button>
           </div>
         ) : (
           <div className="mt-4 space-y-2.5">
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+              <span className="font-bold">Local Dev Simulation Only:</span> No real Pi payment is processed. Disabled in production builds.
+            </div>
             {expired ? (
               <button
                 type="button"
@@ -217,11 +231,9 @@ export function PegPayCheckoutModal({
                 type="button"
                 onClick={handleConfirm}
                 disabled={status === 'submitting'}
-                className="w-full min-h-[48px] rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 active:scale-[0.99] transition disabled:opacity-60"
+                className="w-full min-h-[48px] rounded-xl bg-amber-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-amber-700 active:scale-[0.99] transition disabled:opacity-60"
               >
-                {status === 'submitting'
-                  ? 'Confirming in Pi…'
-                  : `Pay ${formatPiAmount(quote.piTotal)}`}
+                {`Simulate Local Dev Unlock (${formatPiAmount(quote.piTotal)})`}
               </button>
             )}
             <p className="text-center text-xs text-slate-500">
