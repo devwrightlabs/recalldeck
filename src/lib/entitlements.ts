@@ -1,3 +1,4 @@
+import { canCommitPaymentUnlock, type CheckoutEnv } from './checkoutPolicy';
 import {
   ENTITLEMENT_SAVE_FAILED_MESSAGE,
   removePendingPaymentUnlock,
@@ -169,8 +170,17 @@ export function commitPaymentUnlock(
   existing: UserEntitlements,
   record: PendingPaymentUnlock,
   currentPending: PendingPaymentUnlock[],
-  opts?: { digest?: string },
+  opts?: { digest?: string; checkoutEnv?: CheckoutEnv },
 ): CommitPaymentUnlockResult {
+  const policy = canCommitPaymentUnlock(record, opts?.checkoutEnv);
+  if (!policy.allowed) {
+    return {
+      ok: false,
+      entitlements: existing,
+      pendingUnlocks: currentPending,
+      error: policy.reason,
+    };
+  }
   const { records: withPending } = upsertPendingPaymentUnlock(record, currentPending);
   const next = applyPaymentUnlock(existing, record, opts);
   if (!saveEntitlements(next)) {

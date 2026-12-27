@@ -40,6 +40,7 @@ import {
   generateMasteryDigest,
   PEGPAY_ITEMS,
 } from '../lib/pegpay';
+import { CHECKOUT_UNAVAILABLE_MESSAGE, getCheckoutMode } from '../lib/checkoutPolicy';
 import {
   commitDecks,
   computeStreak,
@@ -178,8 +179,14 @@ export function DashboardApp({
     setPendingUnlocksState(next);
   }, []);
 
+  const checkoutDisabled = getCheckoutMode() === 'disabled';
+
   const applyAndCommitUnlock = useCallback(
     async (record: PendingPaymentUnlock, opts?: { silent?: boolean }): Promise<boolean> => {
+      if (getCheckoutMode() === 'disabled') {
+        if (!opts?.silent) showToast(CHECKOUT_UNAVAILABLE_MESSAGE);
+        return false;
+      }
       let digest: string | undefined;
       if (record.sku === 'mastery_badge') {
         digest = await generateMasteryDigest({
@@ -245,6 +252,7 @@ export function DashboardApp({
   useEffect(() => {
     if (recoveryRan.current) return;
     recoveryRan.current = true;
+    if (getCheckoutMode() === 'disabled') return;
     const queued = pendingUnlocksRef.current;
     if (queued.length === 0) return;
     void (async () => {
@@ -530,6 +538,10 @@ export function DashboardApp({
     piTotal: string;
     piTxRef: string;
   }) => {
+    if (getCheckoutMode() === 'disabled') {
+      showToast(CHECKOUT_UNAVAILABLE_MESSAGE);
+      return;
+    }
     const now = Date.now();
     const targetDeck = checkoutReq?.deck ?? decksRef.current[0];
 
@@ -632,38 +644,47 @@ export function DashboardApp({
             data-testid="pending-unlock-banner"
             className="mb-3 rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-2"
           >
-            <p className="font-bold">
-              Payment recorded — finish saving your unlock (no extra charge)
-            </p>
-            <p className="text-amber-900">
-              Free space on this device if storage is full, then tap Retry unlock to activate your paid item.
-            </p>
-            <div className="space-y-2">
-              {pendingUnlocks.map((rec) => (
-                <div
-                  key={rec.piTxRef}
-                  className="flex items-center justify-between gap-2 rounded-xl bg-white/80 border border-amber-200 px-3 py-2"
-                >
-                  <div className="min-w-0">
-                    <p className="font-bold text-slate-900 truncate">
-                      {PEGPAY_ITEMS[rec.sku].title}
-                      {rec.shareCode ? ` · ${rec.shareCode}` : rec.deckTitle ? ` · ${rec.deckTitle}` : ''}
-                    </p>
-                    <p className="text-xs font-mono text-slate-600 truncate">
-                      Ref: {rec.piTxRef}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void applyAndCommitUnlock(rec)}
-                    data-testid={`retry-pending-unlock-${rec.piTxRef}`}
-                    className="min-h-[44px] shrink-0 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700"
-                  >
-                    Retry unlock
-                  </button>
+            {checkoutDisabled ? (
+              <>
+                <p className="font-bold">Pending unlock recovery paused</p>
+                <p className="text-amber-900">{CHECKOUT_UNAVAILABLE_MESSAGE}</p>
+              </>
+            ) : (
+              <>
+                <p className="font-bold">
+                  Payment recorded — finish saving your unlock (no extra charge)
+                </p>
+                <p className="text-amber-900">
+                  Free space on this device if storage is full, then tap Retry unlock to activate your paid item.
+                </p>
+                <div className="space-y-2">
+                  {pendingUnlocks.map((rec) => (
+                    <div
+                      key={rec.piTxRef}
+                      className="flex items-center justify-between gap-2 rounded-xl bg-white/80 border border-amber-200 px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-slate-900 truncate">
+                          {PEGPAY_ITEMS[rec.sku].title}
+                          {rec.shareCode ? ` · ${rec.shareCode}` : rec.deckTitle ? ` · ${rec.deckTitle}` : ''}
+                        </p>
+                        <p className="text-xs font-mono text-slate-600 truncate">
+                          Ref: {rec.piTxRef}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void applyAndCommitUnlock(rec)}
+                        data-testid={`retry-pending-unlock-${rec.piTxRef}`}
+                        className="min-h-[44px] shrink-0 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                      >
+                        Retry unlock
+                      </button>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
+              </>
+            )}
           </div>
         )}
 
@@ -1234,6 +1255,16 @@ export function DashboardApp({
                   <>
                     {/* One-Time Study Passes */}
                     <section className="space-y-3">
+                      {checkoutDisabled && (
+                        <div
+                          role="status"
+                          data-testid="passes-checkout-unavailable-banner"
+                          className="rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-1"
+                        >
+                          <p className="font-bold">Purchases are currently unavailable</p>
+                          <p className="text-amber-900">{CHECKOUT_UNAVAILABLE_MESSAGE}</p>
+                        </div>
+                      )}
                       <div className="flex items-center justify-between px-0.5">
                         <h1 className="text-sm font-extrabold text-slate-900">
                           One-Time Pi Study Passes
