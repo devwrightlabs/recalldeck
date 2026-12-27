@@ -1,9 +1,11 @@
 import { canCommitPaymentUnlock, type CheckoutEnv } from './checkoutPolicy';
 import {
   ENTITLEMENT_SAVE_FAILED_MESSAGE,
+  formatPendingSaveFailedMessage,
   removePendingPaymentUnlock,
   saveEntitlements,
   upsertPendingPaymentUnlock,
+  type UserScopeInput,
 } from './storage';
 import type { Deck, PegPaySku, PendingPaymentUnlock, UserEntitlements } from './types';
 
@@ -177,6 +179,7 @@ export type CommitPaymentUnlockResult =
       ok: false;
       entitlements: UserEntitlements;
       pendingUnlocks: PendingPaymentUnlock[];
+      pendingPersisted: boolean;
       error: string;
     };
 
@@ -190,7 +193,7 @@ export function commitPaymentUnlock(
   existing: UserEntitlements,
   record: PendingPaymentUnlock,
   currentPending: PendingPaymentUnlock[],
-  opts?: { digest?: string; checkoutEnv?: CheckoutEnv },
+  opts?: { digest?: string; checkoutEnv?: CheckoutEnv; user?: UserScopeInput },
 ): CommitPaymentUnlockResult {
   const policy = canCommitPaymentUnlock(record, opts?.checkoutEnv);
   if (!policy.allowed) {
@@ -198,20 +201,29 @@ export function commitPaymentUnlock(
       ok: false,
       entitlements: existing,
       pendingUnlocks: currentPending,
+      pendingPersisted: false,
       error: policy.reason,
     };
   }
-  const { records: withPending } = upsertPendingPaymentUnlock(record, currentPending);
+  const { records: withPending, localOk, sessionOk } = upsertPendingPaymentUnlock(
+    record,
+    currentPending,
+    opts?.user,
+  );
+  const pendingPersisted = localOk || sessionOk;
   const next = applyPaymentUnlock(existing, record, opts);
-  if (!saveEntitlements(next)) {
+  if (!saveEntitlements(next, opts?.user)) {
     return {
       ok: false,
       entitlements: existing,
       pendingUnlocks: withPending,
-      error: ENTITLEMENT_SAVE_FAILED_MESSAGE,
+      pendingPersisted,
+      error: pendingPersisted
+        ? ENTITLEMENT_SAVE_FAILED_MESSAGE
+        : formatPendingSaveFailedMessage(record.piTxRef),
     };
   }
-  const { records: cleaned } = removePendingPaymentUnlock(record.piTxRef, withPending);
+  const { records: cleaned } = removePendingPaymentUnlock(record.piTxRef, withPending, opts?.user);
   return {
     ok: true,
     entitlements: next,

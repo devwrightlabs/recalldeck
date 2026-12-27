@@ -46,6 +46,9 @@ import {
   computeStreak,
   createStarterDecks,
   generateShareCode,
+  claimLegacyData,
+  dismissLegacyClaim,
+  hasClaimableLegacyData,
   loadDecks,
   loadEntitlements,
   loadPendingPaymentUnlocks,
@@ -98,16 +101,20 @@ export function DashboardApp({
   sessionNotPersisted = false,
 }: DashboardAppProps) {
   const [tab, setTab] = useState<Tab>('decks');
-  const [decks, setDecksState] = useState<Deck[]>(() => loadDecks());
+  const [decks, setDecksState] = useState<Deck[]>(() => loadDecks(session));
   const decksRef = useRef<Deck[]>(decks);
-  const [entitlements, setEntitlementsState] = useState<UserEntitlements>(() => loadEntitlements());
+  const [entitlements, setEntitlementsState] = useState<UserEntitlements>(() => loadEntitlements(session));
   const entitlementsRef = useRef<UserEntitlements>(entitlements);
   const [pendingUnlocks, setPendingUnlocksState] = useState<PendingPaymentUnlock[]>(() =>
-    loadPendingPaymentUnlocks(),
+    loadPendingPaymentUnlocks(session),
   );
   const pendingUnlocksRef = useRef<PendingPaymentUnlock[]>(pendingUnlocks);
   const [sessionNoticeDismissed, setSessionNoticeDismissed] = useState(false);
-  const [studyLog, setStudyLog] = useState<StudyLogMap>(() => loadStudyLog());
+  const [pendingNotPersisted, setPendingNotPersisted] = useState(false);
+  const [studyLog, setStudyLog] = useState<StudyLogMap>(() => loadStudyLog(session));
+  const [legacyClaimAvailable, setLegacyClaimAvailable] = useState<boolean>(() => hasClaimableLegacyData(session));
+  const [legacyClaimNotice, setLegacyClaimNotice] = useState<string | null>(null);
+  const [sharedDeckInfoId, setSharedDeckInfoId] = useState<string | null>(null);
   const [activeDeckId, setActiveDeckId] = useState<string | null>(null);
 
   // PegPay Quote state (loading skeleton, error banner, live/cached/reference)
@@ -159,7 +166,7 @@ export function DashboardApp({
 
   /** Write the next deck list first; only update the screen if the write succeeded. */
   const setDecks = (update: Deck[] | ((prev: Deck[]) => Deck[])): boolean => {
-    const result = commitDecks(decksRef.current, update);
+    const result = commitDecks(decksRef.current, update, session);
     if (!result.ok) {
       setStorageError(result.error);
       return false;
@@ -180,7 +187,7 @@ export function DashboardApp({
     setPendingUnlocksState(next);
   }, []);
 
-  const checkoutDisabled = getCheckoutMode() === 'disabled';
+  const checkoutDisabled = import.meta.env.PROD || getCheckoutMode() === 'disabled';
 
   const applyAndCommitUnlock = useCallback(
     async (record: PendingPaymentUnlock, opts?: { silent?: boolean }): Promise<boolean> => {
@@ -202,13 +209,15 @@ export function DashboardApp({
         entitlementsRef.current,
         record,
         pendingUnlocksRef.current,
-        { digest },
+        { digest, user: session },
       );
       setPendingUnlocks(res.pendingUnlocks);
       if (!res.ok) {
+        setPendingNotPersisted(!res.pendingPersisted);
         if (!opts?.silent) setStorageError(res.error);
         return false;
       }
+      setPendingNotPersisted(false);
       setEntitlements(res.entitlements);
       setStorageError(null);
       if (!opts?.silent) {
@@ -322,7 +331,7 @@ export function DashboardApp({
     if (!saved) return;
     const k = todayKey();
     const nextLog = { ...studyLog, [k]: (studyLog[k] ?? 0) + 1 };
-    if (saveStudyLog(nextLog)) setStudyLog(nextLog);
+    if (saveStudyLog(nextLog, session)) setStudyLog(nextLog);
     else setStorageError('Your card review was saved, but today\'s study count could not be saved. Storage may be full.');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [studyLog]);
@@ -617,6 +626,57 @@ export function DashboardApp({
           </div>
         </header>
 
+        {/* Unowned data from before the update: offer an explicit claim */}
+        {legacyClaimAvailable && (
+          <div
+            role="status"
+            data-testid="legacy-claim-banner"
+            className="mb-3 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-950 space-y-2"
+          >
+            <p className="font-bold">Study data from before the update is saved on this device</p>
+            <p className="text-sky-900">
+              It was left signed out, so it is kept separate and has not been added to any account. It may belong to someone else who used this device. If it is yours, add it to this account. It will be merged with what you already have.
+            </p>
+            {legacyClaimNotice && <p className="font-semibold text-rose-800">{legacyClaimNotice}</p>}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                data-testid="legacy-claim-btn"
+                onClick={() => {
+                  const res = claimLegacyData(session);
+                  if (!res.ok) {
+                    setLegacyClaimNotice(res.error ?? 'Could not add the earlier data.');
+                    return;
+                  }
+                  decksRef.current = res.decks;
+                  setDecksState(res.decks);
+                  entitlementsRef.current = res.entitlements;
+                  setEntitlementsState(res.entitlements);
+                  setPendingUnlocks(res.pendingUnlocks);
+                  setStudyLog(res.studyLog);
+                  setLegacyClaimNotice(null);
+                  setLegacyClaimAvailable(false);
+                }}
+                className="min-h-[44px] rounded-xl bg-sky-700 px-3 font-bold text-white hover:bg-sky-800"
+              >
+                Add it to my account
+              </button>
+              <button
+                type="button"
+                data-testid="legacy-claim-dismiss"
+                onClick={() => {
+                  dismissLegacyClaim(session);
+                  setLegacyClaimAvailable(false);
+                }}
+                className="min-h-[44px] rounded-xl border border-sky-300 bg-white px-3 font-semibold text-sky-900"
+              >
+                Not mine
+              </button>
+            </div>
+          </div>
+        )}
+
+
         {/* Session persistence notice when saveSession failed on sign-in */}
         {sessionNotPersisted && !sessionNoticeDismissed && (
           <div
@@ -653,10 +713,14 @@ export function DashboardApp({
             ) : (
               <>
                 <p className="font-bold">
-                  Payment recorded — finish saving your unlock (no extra charge)
+                  {pendingNotPersisted
+                    ? 'Unlock not yet saved — device storage blocked saving this pending record'
+                    : 'Payment recorded — finish saving your unlock (no extra charge)'}
                 </p>
                 <p className="text-amber-900">
-                  Free space on this device if storage is full, then tap Retry unlock to activate your paid item.
+                  {pendingNotPersisted
+                    ? 'Do not reload yet. Note your reference below, delete a deck to free space, and tap Retry unlock in this tab.'
+                    : 'Free space on this device if storage is full, then tap Retry unlock to activate your paid item.'}
                 </p>
                 <div className="space-y-2">
                   {pendingUnlocks.map((rec) => (
@@ -976,6 +1040,16 @@ export function DashboardApp({
                             </button>
                           </div>
 
+                          {sharedDeckInfoId === deck.id && (
+                            <p
+                              role="status"
+                              data-testid={'shared-deck-info-' + deck.id}
+                              className="rounded-xl border border-sky-200 bg-sky-50 p-2 text-xs font-semibold text-sky-900"
+                            >
+                              This deck was shared with you from a classmate's squad link. Sharing does not include a Study-Squad pass, and nothing was purchased.
+                            </p>
+                          )}
+
                           {squadShareNotice?.deckId === deck.id && (
                             <p
                               role={squadShareNotice.tone === 'error' ? 'alert' : 'status'}
@@ -1056,10 +1130,16 @@ export function DashboardApp({
                                   disabled={squadUnlocked}
                                   aria-disabled={squadUnlocked || undefined}
                                   data-testid={`squad-pass-${deck.id}`}
+                                  aria-expanded={isSharedDeck ? sharedDeckInfoId === deck.id : undefined}
                                   onClick={() => {
                                     if (squadUnlocked) return;
                                     if (pendingSquad) {
                                       void applyAndCommitUnlock(pendingSquad);
+                                      return;
+                                    }
+                                    if (isSharedDeck) {
+                                      // Informational only: a shared deck never opens squad-pass checkout.
+                                      setSharedDeckInfoId((prev) => (prev === deck.id ? null : deck.id));
                                       return;
                                     }
                                     requestCheckout({
@@ -1079,7 +1159,7 @@ export function DashboardApp({
                                   }`}
                                 >
                                   <Users className="w-3.5 h-3.5 shrink-0" />
-                                  {squadLabel}
+                                  {isSharedDeck ? 'Shared Deck info' : squadLabel}
                                 </button>
                               );
                             })()}
