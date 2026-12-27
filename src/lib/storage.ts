@@ -15,6 +15,8 @@ const KEYS = {
   PENDING_UNLOCKS: 'recalldeck_pending_unlocks_v1',
   STUDY_LOG: 'recalldeck_study_log_v1',
   LEGACY_OWNER: 'recalldeck_legacy_owner_v1',
+  LEGACY_SETTLED: 'recalldeck_legacy_settled_v1',
+  LEGACY_CLAIM_DISMISSED: 'recalldeck_legacy_claim_dismissed_v1',
   FEEDBACK: 'recalldeck_feedback_v1',
 };
 
@@ -110,23 +112,322 @@ function getLegacyOwnerScope(): string | null {
   }
 }
 
-function captureLegacyOwnerIfUnset(session: PiUserSession): void {
+/** Marker stored in LEGACY_OWNER when the legacy data has no known owner. */
+export const LEGACY_UNOWNED = '__unowned__';
+
+function safeLocal(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeSession(): Storage | null {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredSessionRaw(): PiUserSession | null {
+  try {
+    const raw = localStorage.getItem(KEYS.SESSION);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PiUserSession> | null;
+    if (!parsed || typeof parsed.uid !== 'string' || typeof parsed.username !== 'string' || !parsed.uid || !parsed.username) {
+      return null;
+    }
+    return parsed as PiUserSession;
+  } catch {
+    return null;
+  }
+}
+
+function isSignedOutMarked(): boolean {
+  if (signedOutInMemory || readSignedOutCookie()) return true;
+  const ss = safeSession();
+  try {
+    if (ss && ss.getItem(KEYS.SIGNED_OUT_TOMBSTONE) === '1') return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+/**
+ * Decide legacy ownership exactly once, from the session already stored when this
+ * version first runs on the device.
+ * - A stored, still signed-in session becomes the recorded legacy owner.
+ * - If nobody was signed in (for example the previous user signed out before the
+ *   update), the legacy data is recorded as unowned and is never auto-assigned to
+ *   whoever signs in later. It stays separate and can only be claimed explicitly.
+ * Once recorded, later sign-ins, sign-outs, or reloads never change the decision.
+ */
+export function decideLegacyOwnershipOnce(): void {
   try {
     if (typeof localStorage === 'undefined') return;
     if (localStorage.getItem(KEYS.LEGACY_OWNER)) return;
-    if (!hasAnyLegacyUnscopedData()) return;
-    const scope = getUserStorageScope(session);
-    if (scope) { localStorage.setItem(KEYS.LEGACY_OWNER, scope); }
+    const stored = isSignedOutMarked() ? null : readStoredSessionRaw();
+    const scope = stored ? getUserStorageScope(stored) : null;
+    localStorage.setItem(KEYS.LEGACY_OWNER, scope || LEGACY_UNOWNED);
   } catch {
     // best effort
+  }
+}
+
+function legacySettled(): boolean {
+  try {
+    return Boolean(localStorage.getItem(KEYS.LEGACY_SETTLED));
+  } catch {
+    return false;
+  }
+}
+
+function markLegacySettled(scope: string): void {
+  try {
+    localStorage.setItem(KEYS.LEGACY_SETTLED, scope);
+  } catch {
+    // ignore
   }
 }
 
 function canInheritLegacyUnscopedData(user?: UserScopeInput): boolean {
   const scope = getUserStorageScope(user);
   if (!scope) return false;
+  decideLegacyOwnershipOnce();
   const owner = getLegacyOwnerScope();
-  return owner !== null && owner === scope;
+  if (owner === null || owner === LEGACY_UNOWNED || owner !== scope) return false;
+  return !legacySettled();
+}
+
+function readLegacyJson<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function deckIdSignature(list: Deck[]): string {
+  return list.map((d) => d.id).sort().join('|');
+}
+
+function isStarterDeckList(decks: Deck[]): boolean {
+  return deckIdSignature(decks) === deckIdSignature(createStarterDecks(0));
+}
+
+/** Merge legacy decks into existing decks. Existing decks win on id conflicts; starter-only lists yield to legacy. */
+export function mergeLegacyDecks(existing: Deck[], legacy: Deck[]): Deck[] {
+  if (isStarterDeckList(existing)) {
+    const legacyIds = new Set(legacy.map((d) => d.id));
+    return [...legacy, ...existing.filter((d) => !legacyIds.has(d.id))];
+  }
+  const ids = new Set(existing.map((d) => d.id));
+  return [...existing, ...legacy.filter((d) => !ids.has(d.id))];
+}
+
+export function mergeLegacyStudyLog(existing: StudyLogMap, legacy: StudyLogMap): StudyLogMap {
+  const base = JSON.stringify(existing) === JSON.stringify(createStarterStudyLog()) ? {} : existing;
+  const out: StudyLogMap = { ...legacy };
+  for (const [day, count] of Object.entries(base)) {
+    out[day] = Math.max(out[day] ?? 0, count);
+  }
+  return out;
+}
+
+const TIER_RANK: Record<string, number> = { free: 0, exam_pack: 1, term_pass: 2 };
+
+/** Union of unlocks: never drops an existing legitimate unlock. */
+export function mergeLegacyEntitlements(existing: UserEntitlements, legacy: UserEntitlements): UserEntitlements {
+  const tier = (TIER_RANK[legacy.tier] ?? 0) > (TIER_RANK[existing.tier] ?? 0) ? legacy.tier : existing.tier;
+  const expires = [existing.expiresAt, legacy.expiresAt].filter((n): n is number => typeof n === 'number');
+  const unionById = <T extends { id: string }>(a: T[], b: T[]) => {
+    const seen = new Set(a.map((x) => x.id));
+    return [...a, ...b.filter((x) => !seen.has(x.id))];
+  };
+  return {
+    tier,
+    ...(expires.length ? { expiresAt: Math.max(...expires) } : {}),
+    unlockedSquadCodes: Array.from(new Set([...existing.unlockedSquadCodes, ...legacy.unlockedSquadCodes])),
+    certificates: unionById(existing.certificates, legacy.certificates),
+    tips: unionById(existing.tips, legacy.tips),
+  };
+}
+
+function readLegacyPending(): PendingPaymentUnlock[] {
+  return [...readPendingFrom(safeLocal(), KEYS.PENDING_UNLOCKS), ...readPendingFrom(safeSession(), KEYS.PENDING_UNLOCKS)];
+}
+
+function unionPending(a: PendingPaymentUnlock[], b: PendingPaymentUnlock[]): PendingPaymentUnlock[] {
+  const byTx = new Map<string, PendingPaymentUnlock>();
+  for (const rec of [...a, ...b]) if (!byTx.has(rec.piTxRef)) byTx.set(rec.piTxRef, rec);
+  return Array.from(byTx.values());
+}
+
+/**
+ * For the recorded legacy owner: merge legacy data into whatever is already in the
+ * owner's scoped keys (including auto-written starter data), once.
+ */
+function settleLegacyForOwner(user: UserScopeInput): void {
+  const scope = getUserStorageScope(user);
+  if (!scope || !canInheritLegacyUnscopedData(user)) return;
+
+  const scopedDecksRaw = (() => {
+    try {
+      return localStorage.getItem(scopedKey(KEYS.DECKS, user));
+    } catch {
+      return null;
+    }
+  })();
+  const legacyDecks = readLegacyJson<Deck[]>(KEYS.DECKS);
+  if (Array.isArray(legacyDecks)) {
+    let existing: Deck[] | null = null;
+    if (scopedDecksRaw) {
+      try {
+        const parsed = JSON.parse(scopedDecksRaw) as Deck[];
+        if (Array.isArray(parsed)) existing = parsed;
+      } catch {
+        existing = null;
+      }
+    }
+    if (scopedDecksRaw && existing === null) return; // unreadable scoped data: never overwrite
+    saveDecks(existing ? mergeLegacyDecks(existing, legacyDecks) : legacyDecks, user);
+  }
+
+  let legacyEntRaw: string | null = null;
+  try {
+    legacyEntRaw = localStorage.getItem(KEYS.ENTITLEMENTS);
+  } catch {
+    legacyEntRaw = null;
+  }
+  if (legacyEntRaw) {
+    try {
+      const legacyEnt = parseEntitlementsRaw(legacyEntRaw);
+      const scopedRaw = localStorage.getItem(scopedKey(KEYS.ENTITLEMENTS, user));
+      saveEntitlements(scopedRaw ? mergeLegacyEntitlements(parseEntitlementsRaw(scopedRaw), legacyEnt) : legacyEnt, user);
+    } catch {
+      // ignore
+    }
+  }
+
+  const legacyLog = readLegacyJson<StudyLogMap>(KEYS.STUDY_LOG);
+  if (legacyLog && typeof legacyLog === 'object') {
+    const scopedLog = readLegacyJson<StudyLogMap>(scopedKey(KEYS.STUDY_LOG, user));
+    saveStudyLog(scopedLog && typeof scopedLog === 'object' ? mergeLegacyStudyLog(scopedLog, legacyLog) : legacyLog, user);
+  }
+
+  const legacyPending = readLegacyPending();
+  if (legacyPending.length) {
+    const key = scopedKey(KEYS.PENDING_UNLOCKS, user);
+    const scopedPending = [...readPendingFrom(safeLocal(), key), ...readPendingFrom(safeSession(), key)];
+    savePendingPaymentUnlocks(unionPending(scopedPending, legacyPending), user);
+  }
+
+  markLegacySettled(scope);
+}
+
+/** True when unowned legacy data from before the update is waiting and this signed-in user may claim it. */
+export function hasClaimableLegacyData(user?: UserScopeInput): boolean {
+  const scope = getUserStorageScope(user);
+  if (!scope) return false;
+  decideLegacyOwnershipOnce();
+  if (getLegacyOwnerScope() !== LEGACY_UNOWNED) return false;
+  if (legacySettled()) return false;
+  try {
+    const dismissed = JSON.parse(localStorage.getItem(KEYS.LEGACY_CLAIM_DISMISSED) || '[]') as unknown;
+    if (Array.isArray(dismissed) && dismissed.includes(scope)) return false;
+  } catch {
+    // ignore
+  }
+  return hasAnyLegacyUnscopedData();
+}
+
+/** Hide the claim offer for this user only. The legacy data stays stored separately. */
+export function dismissLegacyClaim(user?: UserScopeInput): void {
+  const scope = getUserStorageScope(user);
+  if (!scope) return;
+  try {
+    const dismissed = JSON.parse(localStorage.getItem(KEYS.LEGACY_CLAIM_DISMISSED) || '[]') as unknown;
+    const list = Array.isArray(dismissed) ? dismissed.filter((x) => typeof x === 'string') : [];
+    if (!list.includes(scope)) list.push(scope);
+    localStorage.setItem(KEYS.LEGACY_CLAIM_DISMISSED, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
+export interface LegacyClaimResult {
+  ok: boolean;
+  decks: Deck[];
+  entitlements: UserEntitlements;
+  studyLog: StudyLogMap;
+  pendingUnlocks: PendingPaymentUnlock[];
+  error?: string;
+}
+
+/**
+ * Explicitly claim unowned legacy data for the signed-in user, merging it into
+ * whatever that user already has. The original legacy copies are left untouched.
+ */
+export function claimLegacyData(user: UserScopeInput): LegacyClaimResult {
+  const snapshot = () => ({
+    decks: loadDecks(user),
+    entitlements: loadEntitlements(user),
+    studyLog: loadStudyLog(user),
+    pendingUnlocks: loadPendingPaymentUnlocks(user),
+  });
+  const scope = getUserStorageScope(user);
+  if (!scope || !hasClaimableLegacyData(user)) {
+    return { ok: false, ...snapshot(), error: 'There is no unclaimed data from before the update for this account.' };
+  }
+  const current = snapshot();
+
+  const legacyDecks = readLegacyJson<Deck[]>(KEYS.DECKS);
+  let legacyEntRaw: string | null = null;
+  try {
+    legacyEntRaw = localStorage.getItem(KEYS.ENTITLEMENTS);
+  } catch {
+    legacyEntRaw = null;
+  }
+  const legacyLog = readLegacyJson<StudyLogMap>(KEYS.STUDY_LOG);
+  const legacyPending = readLegacyPending();
+
+  const decks = Array.isArray(legacyDecks) ? mergeLegacyDecks(current.decks, legacyDecks) : current.decks;
+  let entitlements = current.entitlements;
+  if (legacyEntRaw) {
+    try {
+      entitlements = mergeLegacyEntitlements(current.entitlements, parseEntitlementsRaw(legacyEntRaw));
+    } catch {
+      // ignore unreadable legacy entitlements
+    }
+  }
+  const studyLog =
+    legacyLog && typeof legacyLog === 'object' ? mergeLegacyStudyLog(current.studyLog, legacyLog) : current.studyLog;
+  const pendingUnlocks = unionPending(current.pendingUnlocks, legacyPending);
+
+  const okDecks = saveDecks(decks, user);
+  const okEnt = saveEntitlements(entitlements, user);
+  const okLog = saveStudyLog(studyLog, user);
+  const pend = legacyPending.length ? savePendingPaymentUnlocks(pendingUnlocks, user) : { localOk: true, sessionOk: true };
+  if (!okDecks || !okEnt || !okLog || !(pend.localOk || pend.sessionOk)) {
+    return {
+      ok: false,
+      ...current,
+      error:
+        'Could not save the earlier data on this device. Storage may be full. The earlier data is still kept separately.',
+    };
+  }
+  try {
+    localStorage.setItem(KEYS.LEGACY_OWNER, scope);
+  } catch {
+    // ignore
+  }
+  markLegacySettled(scope);
+  return { ok: true, decks, entitlements, studyLog, pendingUnlocks };
 }
 
 
@@ -294,6 +595,7 @@ export function computeStreak(log: StudyLogMap, now = Date.now()): number {
 }
 
 export function loadSession(): PiUserSession | null {
+  decideLegacyOwnershipOnce();
   if (signedOutInMemory || readSignedOutCookie()) {
     return null;
   }
@@ -312,9 +614,7 @@ export function loadSession(): PiUserSession | null {
     if (!parsed || typeof parsed.uid !== 'string' || typeof parsed.username !== 'string' || !parsed.uid || !parsed.username) {
       return null;
     }
-    const valid = parsed as PiUserSession;
-    captureLegacyOwnerIfUnset(valid);
-    return valid;
+    return parsed as PiUserSession;
   } catch {
     return null;
   }
@@ -384,18 +684,8 @@ export function subscribeSignOut(onSignOut: () => void): () => void {
 export function saveSession(session: PiUserSession | null): boolean {
   const ss = getSessionStorage();
   if (!session) {
-    // Preserve ownership of any pre-existing legacy unscoped data before clearing the session.
-    try {
-      const rawPrev = localStorage.getItem(KEYS.SESSION);
-      if (rawPrev) {
-        const prev = JSON.parse(rawPrev) as Partial<PiUserSession> | null;
-        if (prev && typeof prev.uid === 'string' && typeof prev.username === 'string' && prev.uid && prev.username) {
-          captureLegacyOwnerIfUnset(prev as PiUserSession);
-        }
-      }
-    } catch {
-      // ignore
-    }
+    // Record legacy ownership once, from the session stored before this sign-out, if not decided yet.
+    decideLegacyOwnershipOnce();
 
     signedOutInMemory = true;
     writeSignedOutCookie(true);
@@ -428,6 +718,8 @@ export function saveSession(session: PiUserSession | null): boolean {
     return cleared;
   }
 
+  // Decide legacy ownership before a new session replaces whatever was stored.
+  decideLegacyOwnershipOnce();
   signedOutInMemory = false;
   writeSignedOutCookie(false);
   try {
@@ -445,6 +737,7 @@ export function saveSession(session: PiUserSession | null): boolean {
 }
 
 export function loadDecks(user?: UserScopeInput): Deck[] {
+  if (user) settleLegacyForOwner(user);
   const key = scopedKey(KEYS.DECKS, user);
   let raw: string | null = null;
   try {
@@ -529,6 +822,7 @@ function parseEntitlementsRaw(raw: string): UserEntitlements {
 }
 
 export function loadEntitlements(user?: UserScopeInput): UserEntitlements {
+  if (user) settleLegacyForOwner(user);
   const key = scopedKey(KEYS.ENTITLEMENTS, user);
   try {
     const raw = localStorage.getItem(key);
@@ -610,6 +904,7 @@ function writePendingTo(storage: Storage | null, key: string, records: PendingPa
  * scoped to the active Pi user and deduplicated by piTxRef.
  */
 export function loadPendingPaymentUnlocks(user?: UserScopeInput): PendingPaymentUnlock[] {
+  if (user) settleLegacyForOwner(user);
   const key = scopedKey(KEYS.PENDING_UNLOCKS, user);
   let ls: Storage | null = null;
   try {
@@ -674,6 +969,7 @@ export function removePendingPaymentUnlock(
 }
 
 export function loadStudyLog(user?: UserScopeInput): StudyLogMap {
+  if (user) settleLegacyForOwner(user);
   const key = scopedKey(KEYS.STUDY_LOG, user);
   try {
     const raw = localStorage.getItem(key);
