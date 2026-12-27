@@ -249,6 +249,9 @@ describe('Pi-Verified Mastery Certificate sharing', () => {
     });
     expect(outcome).toBe('shared');
     expect(shared.data?.title).toBe('Pi-Verified Mastery Certificate');
+    expect(shared.data?.url).toBe('https://recalldeck-app.pages.dev');
+    expect(shared.data?.text).toContain('Anatomy Sprint');
+    expect(shared.data?.text?.includes('https://recalldeck-app.pages.dev')).toBe(false);
   });
 
   it('falls back to clipboard copy when native share is unavailable', async () => {
@@ -260,6 +263,7 @@ describe('Pi-Verified Mastery Certificate sharing', () => {
     });
     expect(outcome).toBe('copied');
     expect(copied).toContain('Anatomy Sprint');
+    expect(copied).toContain('https://recalldeck-app.pages.dev');
   });
 
   it('does not copy when the user cancels the share sheet', async () => {
