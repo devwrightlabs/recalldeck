@@ -22,6 +22,7 @@ import {
   PEGPAY_ITEMS,
 } from '../lib/pegpay';
 import { computeStreak, createStarterDecks, todayKey } from '../lib/storage';
+import { buildCertificateShareText, shareMasteryCertificate } from '../lib/certificateShare';
 
 describe('FSRS-lite spaced repetition scheduler', () => {
   it('schedules new cards cleanly across all 4 ratings', () => {
@@ -209,5 +210,71 @@ describe('Standing rules & UI copy compliance', () => {
       expect(src).not.toMatch(/\bresale\b|\bresell\b/i);
       expect(src).not.toMatch(/stored value/i);
     }
+  });
+});
+
+describe('Pi-Verified Mastery Certificate sharing', () => {
+  const cert = {
+    id: 'cert-1',
+    deckId: 'deck-1',
+    deckTitle: 'Anatomy Sprint',
+    learnerHandle: '@pioneer',
+    masteryPercent: 92,
+    cardCount: 24,
+    streakDays: 14,
+    issuedAt: 1,
+    digest: 'abc123proof',
+    piTxRef: 'ref-1',
+  };
+
+  it('builds plain-text Pi share copy with the public app link', () => {
+    const text = buildCertificateShareText(cert);
+    expect(text).toContain('Pi-Verified Mastery Certificate');
+    expect(text).toContain('Anatomy Sprint');
+    expect(text).toContain('92% mastered');
+    expect(text).toContain('abc123proof');
+    expect(text).toContain('https://recalldeck-app.pages.dev');
+    expect(text.includes('\u03c0')).toBe(false);
+  });
+
+  it('uses the native share sheet when navigator.share succeeds', async () => {
+    const shared: { data: ShareData | null } = { data: null };
+    const outcome = await shareMasteryCertificate(cert, {
+      share: async (data) => {
+        shared.data = data;
+      },
+      writeText: async () => {
+        throw new Error('clipboard should not run');
+      },
+    });
+    expect(outcome).toBe('shared');
+    expect(shared.data?.title).toBe('Pi-Verified Mastery Certificate');
+  });
+
+  it('falls back to clipboard copy when native share is unavailable', async () => {
+    let copied = '';
+    const outcome = await shareMasteryCertificate(cert, {
+      writeText: async (text) => {
+        copied = text;
+      },
+    });
+    expect(outcome).toBe('copied');
+    expect(copied).toContain('Anatomy Sprint');
+  });
+
+  it('does not copy when the user cancels the share sheet', async () => {
+    let copied = false;
+    const outcome = await shareMasteryCertificate(cert, {
+      share: async () => {
+        const err = new Error('cancelled');
+        err.name = 'AbortError';
+        throw err;
+      },
+      writeText: async () => {
+        copied = true;
+      },
+    });
+    expect(outcome).toBe('cancelled');
+    expect(copied).toBe(false);
   });
 });
