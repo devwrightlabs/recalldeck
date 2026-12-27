@@ -98,16 +98,17 @@ export function DashboardApp({
   sessionNotPersisted = false,
 }: DashboardAppProps) {
   const [tab, setTab] = useState<Tab>('decks');
-  const [decks, setDecksState] = useState<Deck[]>(() => loadDecks());
+  const [decks, setDecksState] = useState<Deck[]>(() => loadDecks(session));
   const decksRef = useRef<Deck[]>(decks);
-  const [entitlements, setEntitlementsState] = useState<UserEntitlements>(() => loadEntitlements());
+  const [entitlements, setEntitlementsState] = useState<UserEntitlements>(() => loadEntitlements(session));
   const entitlementsRef = useRef<UserEntitlements>(entitlements);
   const [pendingUnlocks, setPendingUnlocksState] = useState<PendingPaymentUnlock[]>(() =>
-    loadPendingPaymentUnlocks(),
+    loadPendingPaymentUnlocks(session),
   );
   const pendingUnlocksRef = useRef<PendingPaymentUnlock[]>(pendingUnlocks);
   const [sessionNoticeDismissed, setSessionNoticeDismissed] = useState(false);
-  const [studyLog, setStudyLog] = useState<StudyLogMap>(() => loadStudyLog());
+  const [pendingNotPersisted, setPendingNotPersisted] = useState(false);
+  const [studyLog, setStudyLog] = useState<StudyLogMap>(() => loadStudyLog(session));
   const [activeDeckId, setActiveDeckId] = useState<string | null>(null);
 
   // PegPay Quote state (loading skeleton, error banner, live/cached/reference)
@@ -159,7 +160,7 @@ export function DashboardApp({
 
   /** Write the next deck list first; only update the screen if the write succeeded. */
   const setDecks = (update: Deck[] | ((prev: Deck[]) => Deck[])): boolean => {
-    const result = commitDecks(decksRef.current, update);
+    const result = commitDecks(decksRef.current, update, session);
     if (!result.ok) {
       setStorageError(result.error);
       return false;
@@ -180,7 +181,7 @@ export function DashboardApp({
     setPendingUnlocksState(next);
   }, []);
 
-  const checkoutDisabled = getCheckoutMode() === 'disabled';
+  const checkoutDisabled = import.meta.env.PROD || getCheckoutMode() === 'disabled';
 
   const applyAndCommitUnlock = useCallback(
     async (record: PendingPaymentUnlock, opts?: { silent?: boolean }): Promise<boolean> => {
@@ -202,13 +203,15 @@ export function DashboardApp({
         entitlementsRef.current,
         record,
         pendingUnlocksRef.current,
-        { digest },
+        { digest, user: session },
       );
       setPendingUnlocks(res.pendingUnlocks);
       if (!res.ok) {
+        setPendingNotPersisted(!res.pendingPersisted);
         if (!opts?.silent) setStorageError(res.error);
         return false;
       }
+      setPendingNotPersisted(false);
       setEntitlements(res.entitlements);
       setStorageError(null);
       if (!opts?.silent) {
@@ -322,7 +325,7 @@ export function DashboardApp({
     if (!saved) return;
     const k = todayKey();
     const nextLog = { ...studyLog, [k]: (studyLog[k] ?? 0) + 1 };
-    if (saveStudyLog(nextLog)) setStudyLog(nextLog);
+    if (saveStudyLog(nextLog, session)) setStudyLog(nextLog);
     else setStorageError('Your card review was saved, but today\'s study count could not be saved. Storage may be full.');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [studyLog]);
@@ -653,10 +656,14 @@ export function DashboardApp({
             ) : (
               <>
                 <p className="font-bold">
-                  Payment recorded — finish saving your unlock (no extra charge)
+                  {pendingNotPersisted
+                    ? 'Unlock not yet saved — device storage blocked saving this pending record'
+                    : 'Payment recorded — finish saving your unlock (no extra charge)'}
                 </p>
                 <p className="text-amber-900">
-                  Free space on this device if storage is full, then tap Retry unlock to activate your paid item.
+                  {pendingNotPersisted
+                    ? 'Do not reload yet. Note your reference below, delete a deck to free space, and tap Retry unlock in this tab.'
+                    : 'Free space on this device if storage is full, then tap Retry unlock to activate your paid item.'}
                 </p>
                 <div className="space-y-2">
                   {pendingUnlocks.map((rec) => (

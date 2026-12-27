@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { loadSession, saveSession } from './lib/storage';
+import { getUserStorageScope, loadSession, saveSession, subscribeSignOut } from './lib/storage';
 import type { PiUserSession } from './lib/types';
 import { DashboardApp } from './pages/DashboardApp';
 import { LandingPage } from './pages/LandingPage';
@@ -17,6 +17,13 @@ export function App() {
   const [session, setSession] = useState<PiUserSession | null>(() => loadSession());
   const [sessionNotPersisted, setSessionNotPersisted] = useState(false);
   const [signOutWarning, setSignOutWarning] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeSignOut(() => {
+      setSession(null);
+      setSessionNotPersisted(false);
+    });
+  }, []);
 
   const handleSignIn = async () => {
     if (
@@ -76,6 +83,7 @@ export function App() {
           element={
             session ? (
               <DashboardApp
+                key={getUserStorageScope(session) ?? 'default'}
                 session={session}
                 onSignOut={handleSignOut}
                 sessionNotPersisted={sessionNotPersisted}
