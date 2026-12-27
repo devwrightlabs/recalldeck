@@ -18,6 +18,7 @@ const KEYS = {
   LEGACY_SETTLED: 'recalldeck_legacy_settled_v1',
   LEGACY_MERGE_PROGRESS: 'recalldeck_legacy_merge_progress_v1',
   LEGACY_CLAIM_DISMISSED: 'recalldeck_legacy_claim_dismissed_v1',
+  LEGACY_CLAIMANT: 'recalldeck_legacy_claimant_v1',
   FEEDBACK: 'recalldeck_feedback_v1',
 };
 
@@ -105,11 +106,66 @@ function hasAnyLegacyUnscopedData(): boolean {
 }
 
 function getLegacyOwnerScope(): string | null {
+  const read = readLegacyOwnerSafe();
+  return read.ok ? read.owner : null;
+}
+
+/** Owner marker, distinguishing "not recorded" from "storage could not be read". */
+function readLegacyOwnerSafe(): { ok: true; owner: string | null } | { ok: false } {
   try {
-    if (typeof localStorage === 'undefined') return null;
-    return localStorage.getItem(KEYS.LEGACY_OWNER) || null;
+    if (typeof localStorage === 'undefined') return { ok: false };
+    return { ok: true, owner: localStorage.getItem(KEYS.LEGACY_OWNER) || null };
   } catch {
-    return null;
+    return { ok: false };
+  }
+}
+
+/** Account that started claiming unowned legacy data, if any. Read errors are reported, not hidden. */
+function readLegacyClaimant(): { ok: true; claimant: string | null } | { ok: false } {
+  try {
+    if (typeof localStorage === 'undefined') return { ok: false };
+    return { ok: true, claimant: localStorage.getItem(KEYS.LEGACY_CLAIMANT) || null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Reserve unowned legacy data for one account before any of it is moved.
+ * Returns true only when the reservation is confirmed stored for this account.
+ * Once reserved, only that account may continue or retry the claim.
+ */
+function reserveLegacyClaim(scope: string): boolean {
+  const current = readLegacyClaimant();
+  if (!current.ok) return false;
+  if (current.claimant === scope) return true;
+  if (current.claimant) return false;
+  try {
+    localStorage.setItem(KEYS.LEGACY_CLAIMANT, scope);
+  } catch {
+    return false;
+  }
+  const after = readLegacyClaimant();
+  return after.ok && after.claimant === scope;
+}
+
+/** Write the legacy owner marker and confirm it was stored. */
+function writeLegacyOwner(scope: string): boolean {
+  try {
+    localStorage.setItem(KEYS.LEGACY_OWNER, scope);
+  } catch {
+    return false;
+  }
+  const after = readLegacyOwnerSafe();
+  return after.ok && after.owner === scope;
+}
+
+function readLegacySettledSafe(): { ok: true; settled: string | null } | { ok: false } {
+  try {
+    if (typeof localStorage === 'undefined') return { ok: false };
+    return { ok: true, settled: localStorage.getItem(KEYS.LEGACY_SETTLED) || null };
+  } catch {
+    return { ok: false };
   }
 }
 
@@ -204,16 +260,6 @@ function canInheritLegacyUnscopedData(user?: UserScopeInput): boolean {
   return !legacySettled();
 }
 
-function readLegacyJson<T>(key: string): T | null {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
-  }
-}
-
 function deckIdSignature(list: Deck[]): string {
   return list.map((d) => d.id).sort().join('|');
 }
@@ -260,10 +306,6 @@ export function mergeLegacyEntitlements(existing: UserEntitlements, legacy: User
   };
 }
 
-function readLegacyPending(): PendingPaymentUnlock[] {
-  return [...readPendingFrom(safeLocal(), KEYS.PENDING_UNLOCKS), ...readPendingFrom(safeSession(), KEYS.PENDING_UNLOCKS)];
-}
-
 function unionPending(a: PendingPaymentUnlock[], b: PendingPaymentUnlock[]): PendingPaymentUnlock[] {
   const byTx = new Map<string, PendingPaymentUnlock>();
   for (const rec of [...a, ...b]) if (!byTx.has(rec.piTxRef)) byTx.set(rec.piTxRef, rec);
@@ -285,19 +327,32 @@ function legacyProgressKey(scope: string): string {
 }
 
 function readLegacyProgress(scope: string): LegacyMergeProgress {
+  const res = readLegacyProgressChecked(scope);
+  return res.ok ? res.progress : { scope, done: [], written: {} };
+}
+
+function readLegacyProgressChecked(scope: string): { ok: true; progress: LegacyMergeProgress } | { ok: false } {
   const empty: LegacyMergeProgress = { scope, done: [], written: {} };
+  let raw: string | null;
   try {
-    const raw = localStorage.getItem(legacyProgressKey(scope));
-    if (!raw) return empty;
+    raw = localStorage.getItem(legacyProgressKey(scope));
+  } catch {
+    return { ok: false };
+  }
+  try {
+    if (!raw) return { ok: true, progress: empty };
     const parsed = JSON.parse(raw) as Partial<LegacyMergeProgress> | null;
-    if (!parsed || parsed.scope !== scope) return empty;
+    if (!parsed || parsed.scope !== scope) return { ok: true, progress: empty };
     return {
-      scope,
-      done: Array.isArray(parsed.done) ? parsed.done.filter((p): p is LegacyPart => LEGACY_PARTS.includes(p as LegacyPart)) : [],
-      written: parsed.written && typeof parsed.written === 'object' ? parsed.written : {},
+      ok: true,
+      progress: {
+        scope,
+        done: Array.isArray(parsed.done) ? parsed.done.filter((p): p is LegacyPart => LEGACY_PARTS.includes(p as LegacyPart)) : [],
+        written: parsed.written && typeof parsed.written === 'object' ? parsed.written : {},
+      },
     };
   } catch {
-    return empty;
+    return { ok: true, progress: empty };
   }
 }
 
@@ -433,12 +488,19 @@ function mergeLegacyPart(part: LegacyPart, user: UserScopeInput, priorWritten: s
   }
 
   // pending
-  const legacyPending = readLegacyPending();
+  const legacyLocal = readPendingChecked(safeLocal(), KEYS.PENDING_UNLOCKS);
+  const legacySession = readPendingChecked(safeSession(), KEYS.PENDING_UNLOCKS);
+  if (!legacyLocal.ok || !legacySession.ok) return { status: 'failed' };
+  const legacyPending = [...legacyLocal.records, ...legacySession.records];
   if (!legacyPending.length) return { status: 'skip' };
   const key = scopedKey(KEYS.PENDING_UNLOCKS, user);
-  const scopedPending = [...readPendingFrom(safeLocal(), key), ...readPendingFrom(safeSession(), key)];
+  const scopedLocal = readPendingChecked(safeLocal(), key);
+  const scopedSession = readPendingChecked(safeSession(), key);
+  if (!scopedLocal.ok || !scopedSession.ok) return { status: 'failed' };
+  const scopedPending = [...scopedLocal.records, ...scopedSession.records];
   const next = unionPending(scopedPending, legacyPending);
   const res = savePendingPaymentUnlocks(next, user);
+  // Only local storage survives closing the tab or clearing session storage.
   if (!res.localOk) return { status: 'failed' };
   return { status: 'done', written: JSON.stringify(next) };
 }
@@ -491,7 +553,11 @@ function retireLegacyPart(part: LegacyPart): boolean {
  * Returns true only when every part is done (the caller then marks the legacy data settled).
  */
 function mergeLegacyPartsWithProgress(scope: string, user: UserScopeInput): boolean {
-  const progress = readLegacyProgress(scope);
+  const progressRead = readLegacyProgressChecked(scope);
+  // If the record of finished parts cannot be read, merging could repeat finished parts
+  // and bring back deleted items. Treat it as not finished and retry later.
+  if (!progressRead.ok) return false;
+  const progress = progressRead.progress;
   const completedNow: LegacyPart[] = [];
   let allDone = true;
   let progressPersisted = true;
@@ -553,26 +619,59 @@ function settleLegacyForOwner(user: UserScopeInput): void {
   if (markLegacySettled(scope)) clearLegacyProgress(scope);
 }
 
-/** True when unowned legacy data from before the update is waiting and this signed-in user may claim it. */
-export function hasClaimableLegacyData(user?: UserScopeInput): boolean {
+/** Legacy pending payments kept only in session storage still count as legacy data. */
+function hasLegacySessionPending(): boolean {
+  const res = readPendingChecked(safeSession(), KEYS.PENDING_UNLOCKS);
+  return res.ok && res.records.length > 0;
+}
+
+type ClaimState =
+  | { kind: 'fresh' } // unowned, nobody has started a claim
+  | { kind: 'resume' } // this account started a claim that has not finished
+  | { kind: 'none' };
+
+/**
+ * Whether this signed-in user may start or continue a claim of unowned legacy data.
+ * Once an account has started a claim, the data is reserved for it: only that account
+ * can continue, even if the owner marker was already written or legacy copies were removed.
+ */
+function legacyClaimState(user?: UserScopeInput): ClaimState {
   const scope = getUserStorageScope(user);
-  if (!scope) return false;
+  if (!scope) return { kind: 'none' };
   decideLegacyOwnershipOnce();
-  if (getLegacyOwnerScope() !== LEGACY_UNOWNED) return false;
-  if (legacySettled()) return false;
+  const ownerRead = readLegacyOwnerSafe();
+  const claimantRead = readLegacyClaimant();
+  const settledRead = readLegacySettledSafe();
+  if (!ownerRead.ok || !claimantRead.ok || !settledRead.ok) return { kind: 'none' };
+  if (settledRead.settled) return { kind: 'none' };
+  const owner = ownerRead.owner;
+  const claimant = claimantRead.claimant;
+  if (claimant) {
+    if (claimant !== scope) return { kind: 'none' };
+    return owner === LEGACY_UNOWNED || owner === scope ? { kind: 'resume' } : { kind: 'none' };
+  }
+  if (owner !== LEGACY_UNOWNED) return { kind: 'none' };
   try {
     const dismissed = JSON.parse(localStorage.getItem(KEYS.LEGACY_CLAIM_DISMISSED) || '[]') as unknown;
-    if (Array.isArray(dismissed) && dismissed.includes(scope)) return false;
+    if (Array.isArray(dismissed) && dismissed.includes(scope)) return { kind: 'none' };
   } catch {
     // ignore
   }
-  return hasAnyLegacyUnscopedData();
+  return hasAnyLegacyUnscopedData() || hasLegacySessionPending() ? { kind: 'fresh' } : { kind: 'none' };
+}
+
+/** True when unowned legacy data from before the update is waiting and this signed-in user may claim it. */
+export function hasClaimableLegacyData(user?: UserScopeInput): boolean {
+  return legacyClaimState(user).kind !== 'none';
 }
 
 /** Hide the claim offer for this user only. The legacy data stays stored separately. */
 export function dismissLegacyClaim(user?: UserScopeInput): void {
   const scope = getUserStorageScope(user);
   if (!scope) return;
+  // A claim this account already started stays reserved for it; dismissing cannot release it.
+  const claimant = readLegacyClaimant();
+  if (claimant.ok && claimant.claimant === scope) return;
   try {
     const dismissed = JSON.parse(localStorage.getItem(KEYS.LEGACY_CLAIM_DISMISSED) || '[]') as unknown;
     const list = Array.isArray(dismissed) ? dismissed.filter((x) => typeof x === 'string') : [];
@@ -592,9 +691,31 @@ export interface LegacyClaimResult {
   error?: string;
 }
 
+function legacyCopiesRemain(): boolean {
+  if (hasAnyLegacyUnscopedData() || hasLegacySessionPending()) return true;
+  // If storage cannot be read, do not claim the copies are gone.
+  try {
+    localStorage.getItem(KEYS.DECKS);
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function claimUnfinishedMessage(): string {
+  if (legacyCopiesRemain()) {
+    return 'Could not finish adding the earlier data on this device. Storage may be full. It is reserved for this account, and any earlier data not yet added is still kept separately. Try again after freeing some space.';
+  }
+  return 'Could not finish adding the earlier data on this device. Storage may be full. The earlier data was already moved into this account, which keeps it reserved. Try again after freeing some space.';
+}
+
 /**
  * Explicitly claim unowned legacy data for the signed-in user, merging it into
- * whatever that user already has. The original legacy copies are left untouched.
+ * whatever that user already has.
+ * - The claimant is recorded before any data is moved; if that write fails, nothing changes.
+ * - A started claim is reserved for that account, so no other account can claim it.
+ * - Success is returned only after the owner marker and the settled marker are both stored.
+ * - Pending payments count as saved only when local storage saved them.
  */
 export function claimLegacyData(user: UserScopeInput): LegacyClaimResult {
   const snapshot = () => ({
@@ -604,90 +725,37 @@ export function claimLegacyData(user: UserScopeInput): LegacyClaimResult {
     pendingUnlocks: loadPendingPaymentUnlocks(user),
   });
   const scope = getUserStorageScope(user);
-  if (!scope || !hasClaimableLegacyData(user)) {
+  const state = scope ? legacyClaimState(user) : ({ kind: 'none' } as const);
+  if (!scope || state.kind === 'none') {
     return { ok: false, ...snapshot(), error: 'There is no unclaimed data from before the update for this account.' };
   }
-  const current = snapshot();
 
-  const legacyDecks = readLegacyJson<Deck[]>(KEYS.DECKS);
-  let legacyEntRaw: string | null = null;
-  try {
-    legacyEntRaw = localStorage.getItem(KEYS.ENTITLEMENTS);
-  } catch {
-    legacyEntRaw = null;
-  }
-  const legacyLog = readLegacyJson<StudyLogMap>(KEYS.STUDY_LOG);
-  const legacyPending = readLegacyPending();
-
-  const progress = readLegacyProgress(scope);
-  const completedNow: LegacyPart[] = [];
-  let progressPersisted = true;
-  let failed = false;
-
-  const recordDone = (part: LegacyPart) => {
-    if (!progress.done.includes(part)) progress.done.push(part);
-    completedNow.push(part);
-    progressPersisted = writeLegacyProgress(progress);
-  };
-
-  let decks = current.decks;
-  if (!progress.done.includes('decks')) {
-    decks = Array.isArray(legacyDecks) ? mergeLegacyDecks(current.decks, legacyDecks) : current.decks;
-    if (saveDecks(decks, user)) recordDone('decks');
-    else failed = true;
-  }
-
-  let entitlements = current.entitlements;
-  if (!progress.done.includes('entitlements')) {
-    if (legacyEntRaw) {
-      try {
-        entitlements = mergeLegacyEntitlements(current.entitlements, parseEntitlementsRaw(legacyEntRaw));
-      } catch {
-        // ignore unreadable legacy entitlements
-      }
-    }
-    if (saveEntitlements(entitlements, user)) recordDone('entitlements');
-    else failed = true;
-  }
-
-  let studyLog = current.studyLog;
-  if (!progress.done.includes('studyLog')) {
-    studyLog =
-      legacyLog && typeof legacyLog === 'object' ? mergeLegacyStudyLog(current.studyLog, legacyLog) : current.studyLog;
-    if (saveStudyLog(studyLog, user)) recordDone('studyLog');
-    else failed = true;
-  }
-
-  let pendingUnlocks = current.pendingUnlocks;
-  if (!progress.done.includes('pending')) {
-    pendingUnlocks = unionPending(current.pendingUnlocks, legacyPending);
-    const pend = legacyPending.length ? savePendingPaymentUnlocks(pendingUnlocks, user) : { localOk: true, sessionOk: true };
-    if (pend.localOk || pend.sessionOk) recordDone('pending');
-    else failed = true;
-  }
-
-  if (!progressPersisted && completedNow.length > 0) progressPersisted = writeLegacyProgress(progress);
-  if (!progressPersisted && completedNow.length > 0) {
-    // Progress could not be stored: retire the legacy copies of parts merged now so a retry
-    // cannot merge them again and bring back items the user deleted.
-    for (const part of completedNow) if (!retireLegacyPart(part)) failed = true;
-  }
-
-  if (failed || !LEGACY_PARTS.every((p) => progress.done.includes(p))) {
+  if (!reserveLegacyClaim(scope)) {
     return {
       ok: false,
       ...snapshot(),
       error:
-        'Could not save the earlier data on this device. Storage may be full. The earlier data is still kept separately.',
+        'Could not reserve the earlier data for this account. Storage may be full. Nothing was changed, and the earlier data is still kept separately.',
     };
   }
-  try {
-    localStorage.setItem(KEYS.LEGACY_OWNER, scope);
-  } catch {
-    // ignore
+
+  if (!mergeLegacyPartsWithProgress(scope, user)) {
+    return { ok: false, ...snapshot(), error: claimUnfinishedMessage() };
   }
-  markLegacySettled(scope);
-  return { ok: true, decks, entitlements, studyLog, pendingUnlocks };
+
+  if (!writeLegacyOwner(scope)) {
+    return { ok: false, ...snapshot(), error: claimUnfinishedMessage() };
+  }
+  if (!markLegacySettled(scope)) {
+    return { ok: false, ...snapshot(), error: claimUnfinishedMessage() };
+  }
+  const settledRead = readLegacySettledSafe();
+  const ownerRead = readLegacyOwnerSafe();
+  if (!settledRead.ok || settledRead.settled !== scope || !ownerRead.ok || ownerRead.owner !== scope) {
+    return { ok: false, ...snapshot(), error: claimUnfinishedMessage() };
+  }
+  clearLegacyProgress(scope);
+  return { ok: true, ...snapshot() };
 }
 
 
@@ -1134,14 +1202,28 @@ function isValidPendingUnlock(item: unknown): item is PendingPaymentUnlock {
 }
 
 function readPendingFrom(storage: Storage | null, key: string): PendingPaymentUnlock[] {
-  if (!storage) return [];
+  const res = readPendingChecked(storage, key);
+  return res.ok ? res.records : [];
+}
+
+/** Like readPendingFrom, but reports a storage read error instead of treating it as "nothing stored". */
+function readPendingChecked(
+  storage: Storage | null,
+  key: string,
+): { ok: true; records: PendingPaymentUnlock[] } | { ok: false } {
+  if (!storage) return { ok: true, records: [] };
+  let raw: string | null;
   try {
-    const raw = storage.getItem(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? parsed.filter(isValidPendingUnlock) : [];
+    raw = storage.getItem(key);
   } catch {
-    return [];
+    return { ok: false };
+  }
+  if (!raw) return { ok: true, records: [] };
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return { ok: true, records: Array.isArray(parsed) ? parsed.filter(isValidPendingUnlock) : [] };
+  } catch {
+    return { ok: true, records: [] }; // unreadable JSON: nothing usable
   }
 }
 
