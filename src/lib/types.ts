@@ -29,6 +29,7 @@ export interface Deck {
   createdAt: number;
   updatedAt: number;
   squadUnlocked?: boolean;
+  importedFromSquad?: boolean;
   cards: Flashcard[];
 }
 

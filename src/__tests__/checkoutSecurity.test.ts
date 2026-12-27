@@ -9,6 +9,9 @@ import {
   type CheckoutEnv,
 } from '../lib/checkoutPolicy';
 import { commitPaymentUnlock, isDeckSquadUnlocked } from '../lib/entitlements';
+import { createNewCardSchedule } from '../lib/fsrs';
+import { getDeckSquadButtonLabel, canStartCheckoutForDeck } from '../lib/entitlements';
+import { squadDeckToLocalDeck } from '../lib/squadShare';
 import {
   createStarterDecks,
   loadEntitlements,
@@ -228,5 +231,63 @@ describe('Production checkout fail-closed policy', () => {
     expect(modalSrc).not.toContain('window.Pi.createPayment(');
     expect(modalSrc).toContain('Purchases are currently unavailable');
     expect(modalSrc).toContain('Local Dev Simulation Only');
+  });
+  it('marks decks imported from squad share links with importedFromSquad instead of squadUnlocked', () => {
+    const imported = squadDeckToLocalDeck(
+      {
+        title: 'Organic Chemistry Drill',
+        subject: 'Chemistry',
+        authorHandle: '@classmate',
+        shareCode: 'RD-CHEM-9A2B',
+        truncated: false,
+        cards: [{ front: 'Alkane formula?', back: 'CnH2n+2', kind: 'basic' }],
+      },
+      () => createNewCardSchedule(1_700_000_000_000),
+      1_700_000_000_000,
+    );
+
+    const emptyEnt = {
+      tier: 'free' as const,
+      unlockedSquadCodes: [],
+      certificates: [],
+      tips: [],
+    };
+
+    expect(imported.importedFromSquad).toBe(true);
+    expect(imported.squadUnlocked).toBeUndefined();
+    expect(isDeckSquadUnlocked(imported, emptyEnt)).toBe(false);
+    expect(getDeckSquadButtonLabel(imported, emptyEnt, [])).toBe('Shared Deck');
+    expect(canStartCheckoutForDeck('squad_pass', imported, emptyEnt, []).allowed).toBe(true);
+  });
+
+  it('preserves existing squad unlocks for legacy deck.squadUnlocked and entitlements.unlockedSquadCodes', () => {
+    const legacyDeck = {
+      shareCode: 'RD-LEG-1234',
+      squadUnlocked: true,
+      importedFromSquad: true,
+    };
+    const entitledDeck = {
+      shareCode: 'RD-ENT-5678',
+      importedFromSquad: true,
+    };
+    const normalDeck = {
+      shareCode: 'RD-NORM-0001',
+    };
+
+    const ent = {
+      tier: 'free' as const,
+      unlockedSquadCodes: ['RD-ENT-5678'],
+      certificates: [],
+      tips: [],
+    };
+
+    expect(isDeckSquadUnlocked(legacyDeck, ent)).toBe(true);
+    expect(getDeckSquadButtonLabel(legacyDeck, ent, [])).toBe('Squad On');
+
+    expect(isDeckSquadUnlocked(entitledDeck, ent)).toBe(true);
+    expect(getDeckSquadButtonLabel(entitledDeck, ent, [])).toBe('Squad On');
+
+    expect(isDeckSquadUnlocked(normalDeck, ent)).toBe(false);
+    expect(getDeckSquadButtonLabel(normalDeck, ent, [])).toBe('Squad Pass');
   });
 });

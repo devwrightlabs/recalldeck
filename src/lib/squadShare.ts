@@ -203,7 +203,7 @@ export function squadDeckToLocalDeck(
     subject: shared.subject,
     authorHandle: shared.authorHandle,
     shareCode: shared.shareCode || 'RD-SQUAD-' + now.toString(36).toUpperCase().slice(-4),
-    squadUnlocked: true,
+    importedFromSquad: true,
     createdAt: now,
     updatedAt: now,
     cards: shared.cards.map((c, i) => ({

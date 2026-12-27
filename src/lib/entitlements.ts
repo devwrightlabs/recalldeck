@@ -31,6 +31,26 @@ export function isDeckSquadUnlocked(
   return Boolean(deck.squadUnlocked);
 }
 
+
+export type DeckSquadButtonLabel = 'Squad On' | 'Retry Squad' | 'Shared Deck' | 'Squad Pass';
+
+/**
+ * Resolve the button label for a deck's Study-Squad action.
+ * - Real entitlements (or legacy pre-existing deck.squadUnlocked) show "Squad On".
+ * - Pending payment unlocks show "Retry Squad".
+ * - Decks imported from a classmate's squad share link show "Shared Deck" without granting an entitlement.
+ */
+export function getDeckSquadButtonLabel(
+  deck: Pick<Deck, 'shareCode' | 'squadUnlocked' | 'importedFromSquad'>,
+  entitlements: Pick<UserEntitlements, 'unlockedSquadCodes'>,
+  pendingUnlocks: PendingPaymentUnlock[] = [],
+): DeckSquadButtonLabel {
+  if (isDeckSquadUnlocked(deck, entitlements)) return 'Squad On';
+  if (hasPendingSquadUnlock(deck, pendingUnlocks)) return 'Retry Squad';
+  if (deck.importedFromSquad) return 'Shared Deck';
+  return 'Squad Pass';
+}
+
 export function hasPendingSquadUnlock(
   deck: Pick<Deck, 'shareCode'>,
   pendingUnlocks: PendingPaymentUnlock[],
