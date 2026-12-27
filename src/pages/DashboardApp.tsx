@@ -41,17 +41,23 @@ import {
   PEGPAY_ITEMS,
 } from '../lib/pegpay';
 import {
+  commitDecks,
   computeStreak,
   createStarterDecks,
   generateShareCode,
   loadDecks,
   loadEntitlements,
+  loadPendingPaymentUnlocks,
   loadStudyLog,
-  commitDecks,
-  saveEntitlements,
   saveStudyLog,
   todayKey,
 } from '../lib/storage';
+import {
+  canStartCheckoutForDeck,
+  commitPaymentUnlock,
+  hasPendingSquadUnlock,
+  isDeckSquadUnlocked,
+} from '../lib/entitlements';
 import { shareMasteryCertificate } from '../lib/certificateShare';
 import {
   SQUAD_MAX_PAYLOAD_CHARS,
@@ -69,6 +75,7 @@ import type {
   MasteryCertificate,
   Flashcard,
   PegPaySku,
+  PendingPaymentUnlock,
   PiUserSession,
   QuoteBook,
   StudyLogMap,
@@ -80,13 +87,24 @@ type Tab = 'decks' | 'create' | 'pi';
 interface DashboardAppProps {
   session: PiUserSession;
   onSignOut: () => void;
+  sessionNotPersisted?: boolean;
 }
 
-export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
+export function DashboardApp({
+  session,
+  onSignOut,
+  sessionNotPersisted = false,
+}: DashboardAppProps) {
   const [tab, setTab] = useState<Tab>('decks');
   const [decks, setDecksState] = useState<Deck[]>(() => loadDecks());
   const decksRef = useRef<Deck[]>(decks);
-  const [entitlements, setEntitlements] = useState<UserEntitlements>(() => loadEntitlements());
+  const [entitlements, setEntitlementsState] = useState<UserEntitlements>(() => loadEntitlements());
+  const entitlementsRef = useRef<UserEntitlements>(entitlements);
+  const [pendingUnlocks, setPendingUnlocksState] = useState<PendingPaymentUnlock[]>(() =>
+    loadPendingPaymentUnlocks(),
+  );
+  const pendingUnlocksRef = useRef<PendingPaymentUnlock[]>(pendingUnlocks);
+  const [sessionNoticeDismissed, setSessionNoticeDismissed] = useState(false);
   const [studyLog, setStudyLog] = useState<StudyLogMap>(() => loadStudyLog());
   const [activeDeckId, setActiveDeckId] = useState<string | null>(null);
 
@@ -150,17 +168,100 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     return true;
   };
 
-  const commitEntitlements = (update: (prev: UserEntitlements) => UserEntitlements): boolean => {
-    const next = update(entitlements);
-    if (!saveEntitlements(next)) {
-      setStorageError(
-        'Could not save your pass or certificate on this device. Storage may be full, so this change was not kept.',
+  const setEntitlements = useCallback((next: UserEntitlements) => {
+    entitlementsRef.current = next;
+    setEntitlementsState(next);
+  }, []);
+
+  const setPendingUnlocks = useCallback((next: PendingPaymentUnlock[]) => {
+    pendingUnlocksRef.current = next;
+    setPendingUnlocksState(next);
+  }, []);
+
+  const applyAndCommitUnlock = useCallback(
+    async (record: PendingPaymentUnlock, opts?: { silent?: boolean }): Promise<boolean> => {
+      let digest: string | undefined;
+      if (record.sku === 'mastery_badge') {
+        digest = await generateMasteryDigest({
+          learnerHandle: record.learnerHandle ?? `@${session.username}`,
+          deckTitle: record.deckTitle ?? 'RecallDeck',
+          masteryPercent: record.masteryPercent ?? 80,
+          cardCount: record.cardCount ?? 0,
+          issuedAt: record.recordedAt,
+        });
+      }
+      const res = commitPaymentUnlock(
+        entitlementsRef.current,
+        record,
+        pendingUnlocksRef.current,
+        { digest },
       );
-      return false;
-    }
-    setEntitlements(next);
-    return true;
-  };
+      setPendingUnlocks(res.pendingUnlocks);
+      if (!res.ok) {
+        if (!opts?.silent) setStorageError(res.error);
+        return false;
+      }
+      setEntitlements(res.entitlements);
+      setStorageError(null);
+      if (!opts?.silent) {
+        if (record.sku === 'exam_pack' || record.sku === 'term_pass') {
+          const days = record.sku === 'term_pass' ? 120 : 30;
+          showToast(`${PEGPAY_ITEMS[record.sku].title} unlocked for ${days} days!`);
+        } else if (record.sku === 'mastery_badge') {
+          setTab('pi');
+          showToast('Pi-Verified Mastery Certificate stamped!');
+        } else if (record.sku === 'squad_pass') {
+          showToast(`Study-Squad Pass unlocked for ${record.shareCode ?? 'this deck'}!`);
+        } else if (record.sku === 'creator_tip') {
+          showToast(
+            `Sent ${formatPiAmount(record.piTotal)} tip to ${record.recipientHandle ?? 'creator'} via non-custodial direct Pi checkout!`,
+          );
+        }
+      }
+      return true;
+    },
+    [session.username, setEntitlements, setPendingUnlocks, showToast],
+  );
+
+  const requestCheckout = useCallback(
+    (req: { sku: PegPaySku; deck?: Deck; contextLabel?: string }) => {
+      const check = canStartCheckoutForDeck(
+        req.sku,
+        req.deck,
+        entitlementsRef.current,
+        pendingUnlocksRef.current,
+      );
+      if (!check.allowed) {
+        showToast(check.reason);
+        return;
+      }
+      setCheckoutReq(req);
+    },
+    [showToast],
+  );
+
+  // On mount, silently retry any pending verified payment unlocks persisted before reload.
+  const recoveryRan = useRef(false);
+  useEffect(() => {
+    if (recoveryRan.current) return;
+    recoveryRan.current = true;
+    const queued = pendingUnlocksRef.current;
+    if (queued.length === 0) return;
+    void (async () => {
+      let recovered = 0;
+      for (const rec of queued) {
+        const ok = await applyAndCommitUnlock(rec, { silent: true });
+        if (ok) recovered++;
+      }
+      if (recovered > 0) {
+        showToast(
+          recovered === 1
+            ? 'Recovered your previous Pi unlock automatically.'
+            : `Recovered ${recovered} previous Pi unlocks automatically.`,
+        );
+      }
+    })();
+  }, [applyAndCommitUnlock, showToast]);
 
   const hasPaidPass =
     entitlements.tier === 'exam_pack' || entitlements.tier === 'term_pass';
@@ -408,7 +509,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
 
   const handleDownloadIcs = (deck: Deck) => {
     if (!hasPaidPass) {
-      setCheckoutReq({ sku: 'exam_pack', contextLabel: 'Unlock .ics Exam Planner' });
+      requestCheckout({ sku: 'exam_pack', contextLabel: 'Unlock .ics Exam Planner' });
       return;
     }
     const targetDate = deck.examDate || new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
@@ -430,90 +531,34 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     piTxRef: string;
   }) => {
     const now = Date.now();
-    if (result.sku === 'exam_pack' || result.sku === 'term_pass') {
-      const days = result.sku === 'term_pass' ? 120 : 30;
-      const saved = commitEntitlements((prev) => ({
-        ...prev,
-        tier: result.sku as 'exam_pack' | 'term_pass',
-        expiresAt: now + days * 86_400_000,
-      }));
-      if (!saved) return;
-      showToast(`${PEGPAY_ITEMS[result.sku].title} unlocked for ${days} days!`);
+    const targetDeck = checkoutReq?.deck ?? decksRef.current[0];
+
+    if (
+      (result.sku === 'mastery_badge' ||
+        result.sku === 'squad_pass' ||
+        result.sku === 'creator_tip') &&
+      !targetDeck
+    ) {
       return;
     }
 
-    if (result.sku === 'mastery_badge') {
-      const targetDeck = checkoutReq?.deck ?? decks[0];
-      if (!targetDeck) return;
-      const masteryPercent = Math.max(computeDeckMastery(targetDeck.cards), 80);
-      const streakDays = Math.max(computeStreak(studyLog, now), 1);
-      const digest = await generateMasteryDigest({
-        learnerHandle: `@${session.username}`,
-        deckTitle: targetDeck.title,
-        masteryPercent,
-        cardCount: targetDeck.cards.length,
-        issuedAt: now,
-      });
-      const saved = commitEntitlements((prev) => ({
-        ...prev,
-        certificates: [
-          {
-            id: `cert-${now}`,
-            deckId: targetDeck.id,
-            deckTitle: targetDeck.title,
-            learnerHandle: `@${session.username}`,
-            masteryPercent,
-            cardCount: targetDeck.cards.length,
-            streakDays,
-            issuedAt: now,
-            digest,
-            piTxRef: result.piTxRef,
-          },
-          ...prev.certificates,
-        ],
-      }));
-      if (!saved) return;
-      setTab('pi');
-      showToast('Pi-Verified Mastery Certificate stamped!');
-      return;
-    }
+    const record: PendingPaymentUnlock = {
+      id: `unlock-${now}-${result.piTxRef}`,
+      sku: result.sku,
+      piTotal: result.piTotal,
+      piTxRef: result.piTxRef,
+      recordedAt: now,
+      deckId: targetDeck?.id,
+      deckTitle: targetDeck?.title,
+      shareCode: targetDeck?.shareCode,
+      recipientHandle: targetDeck?.authorHandle,
+      learnerHandle: `@${session.username}`,
+      masteryPercent: targetDeck ? Math.max(computeDeckMastery(targetDeck.cards), 80) : undefined,
+      cardCount: targetDeck?.cards.length,
+      streakDays: Math.max(computeStreak(studyLog, now), 1),
+    };
 
-    if (result.sku === 'squad_pass') {
-      const targetDeck = checkoutReq?.deck ?? decks[0];
-      if (!targetDeck) return;
-      const deckSaved = setDecks((prev) =>
-        prev.map((d) => (d.id === targetDeck.id ? { ...d, squadUnlocked: true } : d)),
-      );
-      const saved = commitEntitlements((prev) => ({
-        ...prev,
-        unlockedSquadCodes: Array.from(new Set([targetDeck.shareCode, ...prev.unlockedSquadCodes])),
-      }));
-      if (!saved || !deckSaved) return;
-      showToast(`Study-Squad Pass unlocked for ${targetDeck.shareCode}!`);
-      return;
-    }
-
-    if (result.sku === 'creator_tip') {
-      const targetDeck = checkoutReq?.deck ?? decks[0];
-      if (!targetDeck) return;
-      const saved = commitEntitlements((prev) => ({
-        ...prev,
-        tips: [
-          {
-            id: `tip-${now}`,
-            deckId: targetDeck.id,
-            deckTitle: targetDeck.title,
-            recipientHandle: targetDeck.authorHandle,
-            piAmount: result.piTotal,
-            sentAt: now,
-            piTxRef: result.piTxRef,
-          },
-          ...prev.tips,
-        ],
-      }));
-      if (!saved) return;
-      showToast(`Sent ${formatPiAmount(result.piTotal)} tip to ${targetDeck.authorHandle} via non-custodial direct Pi checkout!`);
-    }
+    await applyAndCommitUnlock(record);
   };
 
   return (
@@ -558,6 +603,69 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
             </button>
           </div>
         </header>
+
+        {/* Session persistence notice when saveSession failed on sign-in */}
+        {sessionNotPersisted && !sessionNoticeDismissed && (
+          <div
+            role="status"
+            data-testid="session-not-persisted-notice"
+            className="mb-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-semibold text-amber-900 flex items-start justify-between gap-2"
+          >
+            <span>
+              Signed in for this tab only — device storage is full or blocked, so you&apos;ll need to sign in again after reloading.
+            </span>
+            <button
+              type="button"
+              onClick={() => setSessionNoticeDismissed(true)}
+              aria-label="Dismiss session persistence notice"
+              className="min-h-[44px] min-w-[44px] -my-2 -mr-2 shrink-0 inline-flex items-center justify-center rounded-xl text-amber-900"
+            >
+              OK
+            </button>
+          </div>
+        )}
+
+        {/* Recoverable pending payment unlocks */}
+        {pendingUnlocks.length > 0 && (
+          <div
+            role="alert"
+            data-testid="pending-unlock-banner"
+            className="mb-3 rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-2"
+          >
+            <p className="font-bold">
+              Payment recorded — finish saving your unlock (no extra charge)
+            </p>
+            <p className="text-amber-900">
+              Free space on this device if storage is full, then tap Retry unlock to activate your paid item.
+            </p>
+            <div className="space-y-2">
+              {pendingUnlocks.map((rec) => (
+                <div
+                  key={rec.piTxRef}
+                  className="flex items-center justify-between gap-2 rounded-xl bg-white/80 border border-amber-200 px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-900 truncate">
+                      {PEGPAY_ITEMS[rec.sku].title}
+                      {rec.shareCode ? ` · ${rec.shareCode}` : rec.deckTitle ? ` · ${rec.deckTitle}` : ''}
+                    </p>
+                    <p className="text-xs font-mono text-slate-600 truncate">
+                      Ref: {rec.piTxRef}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void applyAndCommitUnlock(rec)}
+                    data-testid={`retry-pending-unlock-${rec.piTxRef}`}
+                    className="min-h-[44px] shrink-0 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                  >
+                    Retry unlock
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Storage failure banner: shown when a save did not reach this device's storage */}
         {storageError && (
@@ -611,9 +719,9 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
             deck={activeDeck}
             hasPaidPass={hasPaidPass}
             onRateCard={handleRateCard}
-            onOpenPassModal={() => setCheckoutReq({ sku: 'exam_pack' })}
+            onOpenPassModal={() => requestCheckout({ sku: 'exam_pack' })}
             onStampCertificate={(deck) =>
-              setCheckoutReq({
+              requestCheckout({
                 sku: 'mastery_badge',
                 deck,
                 contextLabel: deck.title,
@@ -904,7 +1012,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                             <button
                               type="button"
                               onClick={() =>
-                                setCheckoutReq({
+                                requestCheckout({
                                   sku: 'mastery_badge',
                                   deck,
                                   contextLabel: deck.title,
@@ -915,24 +1023,44 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                               <Award className="w-3.5 h-3.5 shrink-0" />
                               Certify
                             </button>
+                            {(() => {
+                              const squadUnlocked = isDeckSquadUnlocked(deck, entitlements);
+                              const pendingSquad = hasPendingSquadUnlock(deck, pendingUnlocks);
+                              return (
+                                <button
+                                  type="button"
+                                  disabled={squadUnlocked}
+                                  aria-disabled={squadUnlocked || undefined}
+                                  data-testid={`squad-pass-${deck.id}`}
+                                  onClick={() => {
+                                    if (squadUnlocked) return;
+                                    if (pendingSquad) {
+                                      void applyAndCommitUnlock(pendingSquad);
+                                      return;
+                                    }
+                                    requestCheckout({
+                                      sku: 'squad_pass',
+                                      deck,
+                                      contextLabel: `Squad ${deck.shareCode}`,
+                                    });
+                                  }}
+                                  className={`min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl px-2 text-xs font-semibold ${
+                                    squadUnlocked
+                                      ? 'bg-emerald-100 text-emerald-900 border border-emerald-200 opacity-90 cursor-default'
+                                      : pendingSquad
+                                        ? 'bg-amber-100 text-amber-900 border border-amber-300 hover:bg-amber-200'
+                                        : 'bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100'
+                                  }`}
+                                >
+                                  <Users className="w-3.5 h-3.5 shrink-0" />
+                                  {squadUnlocked ? 'Squad On' : pendingSquad ? 'Retry Squad' : 'Squad Pass'}
+                                </button>
+                              );
+                            })()}
                             <button
                               type="button"
                               onClick={() =>
-                                setCheckoutReq({
-                                  sku: 'squad_pass',
-                                  deck,
-                                  contextLabel: `Squad ${deck.shareCode}`,
-                                })
-                              }
-                              className="min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-50/70 px-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
-                            >
-                              <Users className="w-3.5 h-3.5 shrink-0" />
-                              {deck.squadUnlocked ? 'Squad On' : 'Squad Pass'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCheckoutReq({
+                                requestCheckout({
                                   sku: 'creator_tip',
                                   deck,
                                   contextLabel: `Tip ${deck.authorHandle}`,
@@ -1159,7 +1287,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
 
                             <button
                               type="button"
-                              onClick={() => setCheckoutReq({ sku })}
+                              onClick={() => requestCheckout({ sku })}
                               disabled={active}
                               className={`w-full min-h-[44px] rounded-xl text-xs font-bold transition ${
                                 active
@@ -1200,7 +1328,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                             <button
                               type="button"
                               onClick={() =>
-                                setCheckoutReq({
+                                requestCheckout({
                                   sku: 'mastery_badge',
                                   deck: decks[0],
                                   contextLabel: decks[0].title,

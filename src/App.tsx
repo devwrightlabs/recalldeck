@@ -10,8 +10,13 @@ function isPiBrowser(): boolean {
   return typeof navigator !== 'undefined' && /PiBrowser/i.test(navigator.userAgent);
 }
 
+const SIGN_OUT_STORAGE_WARNING =
+  'Signed out for this tab, but device storage blocked clearing your saved session. On a shared phone, clear site data or close the browser before handing it off.';
+
 export function App() {
   const [session, setSession] = useState<PiUserSession | null>(() => loadSession());
+  const [sessionNotPersisted, setSessionNotPersisted] = useState(false);
+  const [signOutWarning, setSignOutWarning] = useState<string | null>(null);
 
   const handleSignIn = async () => {
     if (
@@ -33,7 +38,9 @@ export function App() {
             mode: 'pi_browser',
             signedInAt: Date.now(),
           };
-          saveSession(next);
+          const persisted = saveSession(next);
+          setSessionNotPersisted(!persisted);
+          setSignOutWarning(null);
           setSession(next);
           return;
         }
@@ -48,13 +55,17 @@ export function App() {
       mode: 'preview',
       signedInAt: Date.now(),
     };
-    saveSession(previewSession);
+    const persisted = saveSession(previewSession);
+    setSessionNotPersisted(!persisted);
+    setSignOutWarning(null);
     setSession(previewSession);
   };
 
   const handleSignOut = () => {
-    saveSession(null);
+    const cleared = saveSession(null);
     setSession(null);
+    setSessionNotPersisted(false);
+    setSignOutWarning(cleared ? null : SIGN_OUT_STORAGE_WARNING);
   };
 
   return (
@@ -64,9 +75,17 @@ export function App() {
           path="/"
           element={
             session ? (
-              <DashboardApp session={session} onSignOut={handleSignOut} />
+              <DashboardApp
+                session={session}
+                onSignOut={handleSignOut}
+                sessionNotPersisted={sessionNotPersisted}
+              />
             ) : (
-              <LandingPage onSignIn={handleSignIn} />
+              <LandingPage
+                onSignIn={handleSignIn}
+                signOutWarning={signOutWarning}
+                onDismissSignOutWarning={() => setSignOutWarning(null)}
+              />
             )
           }
         />
