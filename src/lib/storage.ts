@@ -1,13 +1,29 @@
 import { createNewCardSchedule } from './fsrs';
-import type { Deck, PiUserSession, StudyLogMap, UserEntitlements } from './types';
+import type {
+  Deck,
+  PendingPaymentUnlock,
+  PiUserSession,
+  StudyLogMap,
+  UserEntitlements,
+} from './types';
 
 const KEYS = {
   SESSION: 'recalldeck_session_v1',
+  SIGNED_OUT_TOMBSTONE: 'recalldeck_signed_out_v1',
   DECKS: 'recalldeck_decks_v1',
   ENTITLEMENTS: 'recalldeck_entitlements_v1',
+  PENDING_UNLOCKS: 'recalldeck_pending_unlocks_v1',
   STUDY_LOG: 'recalldeck_study_log_v1',
   FEEDBACK: 'recalldeck_feedback_v1',
 };
+
+function getSessionStorage(): Storage | null {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
 
 export function todayKey(now = Date.now()): string {
   const d = new Date(now);
@@ -166,18 +182,71 @@ export function computeStreak(log: StudyLogMap, now = Date.now()): number {
 
 export function loadSession(): PiUserSession | null {
   try {
+    const ss = getSessionStorage();
+    if (ss && ss.getItem(KEYS.SIGNED_OUT_TOMBSTONE) === '1') {
+      return null;
+    }
+  } catch {
+    // ignore sessionStorage read errors
+  }
+  try {
     const raw = localStorage.getItem(KEYS.SESSION);
-    return raw ? (JSON.parse(raw) as PiUserSession) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PiUserSession> | null;
+    if (!parsed || typeof parsed.uid !== 'string' || typeof parsed.username !== 'string' || !parsed.uid || !parsed.username) {
+      return null;
+    }
+    return parsed as PiUserSession;
   } catch {
     return null;
   }
 }
 
-/** Returns true only when the write (or removal) actually reached storage. */
+/**
+ * Returns true only when the write (or removal) actually reached localStorage.
+ * On sign-out (session === null), sets a sessionStorage tombstone so a failed
+ * localStorage removal cannot restore the previous session after reload on a shared phone,
+ * and falls back to overwriting the key with "" if removeItem throws or leaves data behind.
+ */
 export function saveSession(session: PiUserSession | null): boolean {
+  const ss = getSessionStorage();
+  if (!session) {
+    try {
+      ss?.setItem(KEYS.SIGNED_OUT_TOMBSTONE, '1');
+    } catch {
+      // best effort tombstone
+    }
+
+    let cleared = false;
+    try {
+      localStorage.removeItem(KEYS.SESSION);
+      const remaining = localStorage.getItem(KEYS.SESSION);
+      cleared = !remaining;
+    } catch {
+      cleared = false;
+    }
+
+    if (!cleared) {
+      try {
+        localStorage.setItem(KEYS.SESSION, '');
+        const remaining = localStorage.getItem(KEYS.SESSION);
+        cleared = !remaining;
+      } catch {
+        cleared = false;
+      }
+    }
+
+    return cleared;
+  }
+
   try {
-    if (!session) localStorage.removeItem(KEYS.SESSION);
-    else localStorage.setItem(KEYS.SESSION, JSON.stringify(session));
+    ss?.removeItem(KEYS.SIGNED_OUT_TOMBSTONE);
+  } catch {
+    // best effort clear tombstone
+  }
+
+  try {
+    localStorage.setItem(KEYS.SESSION, JSON.stringify(session));
     return true;
   } catch {
     return false;
@@ -218,6 +287,9 @@ export function saveDecks(decks: Deck[]): boolean {
 export const DECK_SAVE_FAILED_MESSAGE =
   'Could not save your decks on this device. Storage may be full. Nothing was changed, and your existing decks are still saved. Delete a deck you no longer need, then try again.';
 
+export const ENTITLEMENT_SAVE_FAILED_MESSAGE =
+  'Your payment was recorded, but device storage is full so the unlock could not be saved yet. Delete a deck to free space and tap "Retry unlock" — you will not be charged again.';
+
 /**
  * Compute the next deck list and write it before anything is shown as saved.
  * On a failed write the caller keeps `existing` unchanged.
@@ -234,7 +306,16 @@ export function commitDecks(
 export function loadEntitlements(): UserEntitlements {
   try {
     const raw = localStorage.getItem(KEYS.ENTITLEMENTS);
-    if (raw) return JSON.parse(raw) as UserEntitlements;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UserEntitlements>;
+      return {
+        tier: parsed.tier === 'exam_pack' || parsed.tier === 'term_pass' ? parsed.tier : 'free',
+        expiresAt: typeof parsed.expiresAt === 'number' ? parsed.expiresAt : undefined,
+        unlockedSquadCodes: Array.isArray(parsed.unlockedSquadCodes) ? parsed.unlockedSquadCodes : [],
+        certificates: Array.isArray(parsed.certificates) ? parsed.certificates : [],
+        tips: Array.isArray(parsed.tips) ? parsed.tips : [],
+      };
+    }
   } catch {
     // ignore
   }
@@ -253,6 +334,95 @@ export function saveEntitlements(ent: UserEntitlements): boolean {
   } catch {
     return false;
   }
+}
+
+function isValidPendingUnlock(item: unknown): item is PendingPaymentUnlock {
+  if (!item || typeof item !== 'object') return false;
+  const r = item as Record<string, unknown>;
+  return (
+    typeof r.id === 'string' &&
+    typeof r.sku === 'string' &&
+    typeof r.piTotal === 'string' &&
+    typeof r.piTxRef === 'string' &&
+    typeof r.recordedAt === 'number'
+  );
+}
+
+function readPendingFrom(storage: Storage | null): PendingPaymentUnlock[] {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(KEYS.PENDING_UNLOCKS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter(isValidPendingUnlock) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingTo(storage: Storage | null, records: PendingPaymentUnlock[]): boolean {
+  if (!storage) return false;
+  try {
+    if (records.length === 0) {
+      storage.removeItem(KEYS.PENDING_UNLOCKS);
+    } else {
+      storage.setItem(KEYS.PENDING_UNLOCKS, JSON.stringify(records));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Load recoverable pending payment unlock records from localStorage and sessionStorage,
+ * deduplicated by piTxRef.
+ */
+export function loadPendingPaymentUnlocks(): PendingPaymentUnlock[] {
+  let ls: Storage | null = null;
+  try {
+    ls = typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    ls = null;
+  }
+  const combined = [...readPendingFrom(ls), ...readPendingFrom(getSessionStorage())];
+  const byTx = new Map<string, PendingPaymentUnlock>();
+  for (const rec of combined) {
+    if (!byTx.has(rec.piTxRef)) byTx.set(rec.piTxRef, rec);
+  }
+  return Array.from(byTx.values()).sort((a, b) => b.recordedAt - a.recordedAt);
+}
+
+export function savePendingPaymentUnlocks(
+  records: PendingPaymentUnlock[],
+): { localOk: boolean; sessionOk: boolean } {
+  let ls: Storage | null = null;
+  try {
+    ls = typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    ls = null;
+  }
+  const localOk = writePendingTo(ls, records);
+  const sessionOk = writePendingTo(getSessionStorage(), records);
+  return { localOk, sessionOk };
+}
+
+export function upsertPendingPaymentUnlock(
+  record: PendingPaymentUnlock,
+  inMemory: PendingPaymentUnlock[] = loadPendingPaymentUnlocks(),
+): { records: PendingPaymentUnlock[]; localOk: boolean; sessionOk: boolean } {
+  const next = [record, ...inMemory.filter((r) => r.piTxRef !== record.piTxRef)];
+  const { localOk, sessionOk } = savePendingPaymentUnlocks(next);
+  return { records: next, localOk, sessionOk };
+}
+
+export function removePendingPaymentUnlock(
+  piTxRef: string,
+  inMemory: PendingPaymentUnlock[] = loadPendingPaymentUnlocks(),
+): { records: PendingPaymentUnlock[]; localOk: boolean; sessionOk: boolean } {
+  const next = inMemory.filter((r) => r.piTxRef !== piTxRef);
+  const { localOk, sessionOk } = savePendingPaymentUnlocks(next);
+  return { records: next, localOk, sessionOk };
 }
 
 export function loadStudyLog(): StudyLogMap {

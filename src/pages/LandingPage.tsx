@@ -5,9 +5,15 @@ import { BrandMark } from '../components/BrandMark';
 
 interface LandingPageProps {
   onSignIn: () => Promise<void>;
+  signOutWarning?: string | null;
+  onDismissSignOutWarning?: () => void;
 }
 
-export function LandingPage({ onSignIn }: LandingPageProps) {
+export function LandingPage({
+  onSignIn,
+  signOutWarning,
+  onDismissSignOutWarning,
+}: LandingPageProps) {
   const [signingIn, setSigningIn] = useState(false);
 
   const handleClick = async () => {
@@ -44,6 +50,26 @@ export function LandingPage({ onSignIn }: LandingPageProps) {
             <span>Support</span>
           </Link>
         </header>
+
+        {signOutWarning && (
+          <div
+            role="alert"
+            data-testid="signout-warning"
+            className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-900 flex items-start justify-between gap-2"
+          >
+            <span>{signOutWarning}</span>
+            {onDismissSignOutWarning && (
+              <button
+                type="button"
+                onClick={onDismissSignOutWarning}
+                aria-label="Dismiss sign-out warning"
+                className="min-h-[44px] min-w-[44px] -my-2 -mr-2 shrink-0 inline-flex items-center justify-center rounded-xl text-amber-900"
+              >
+                OK
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Problem-first Hero */}
         <section className="mt-7 rounded-3xl bg-white border border-slate-200/90 p-5 shadow-xs">

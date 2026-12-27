@@ -100,3 +100,19 @@ export interface QuoteBook {
 export interface StudyLogMap {
   [yyyyMmDd: string]: number; // cards reviewed that day
 }
+
+export interface PendingPaymentUnlock {
+  id: string;
+  sku: PegPaySku;
+  piTotal: string;
+  piTxRef: string;
+  recordedAt: number;
+  deckId?: string;
+  deckTitle?: string;
+  shareCode?: string;
+  recipientHandle?: string;
+  learnerHandle?: string;
+  masteryPercent?: number;
+  cardCount?: number;
+  streakDays?: number;
+}
