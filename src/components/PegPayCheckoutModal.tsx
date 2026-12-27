@@ -47,8 +47,7 @@ export function PegPayCheckoutModal({
   onClose,
 }: PegPayCheckoutModalProps) {
   const item = PEGPAY_ITEMS[sku];
-  const checkoutMode = getCheckoutMode();
-  const checkoutDisabled = checkoutMode === 'disabled';
+  const checkoutDisabled = import.meta.env.PROD || getCheckoutMode() === 'disabled';
 
   const [now, setNow] = useState(() => Date.now());
   const [status, setStatus] = useState<'idle' | 'submitting' | 'refreshing' | 'error' | 'success'>('idle');
@@ -78,7 +77,7 @@ export function PegPayCheckoutModal({
   };
 
   const handleConfirm = () => {
-    if (status === 'submitting') return;
+    if (import.meta.env.PROD || status === 'submitting') return;
     setErrorMsg(null);
 
     const outcome = runCheckoutAttempt({
@@ -171,7 +170,7 @@ export function PegPayCheckoutModal({
           </div>
         )}
 
-        {checkoutDisabled ? (
+        {import.meta.env.PROD || checkoutDisabled ? (
           <div
             role="status"
             data-testid="checkout-unavailable-notice"

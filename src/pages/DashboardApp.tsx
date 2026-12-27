@@ -56,6 +56,7 @@ import {
 import {
   canStartCheckoutForDeck,
   commitPaymentUnlock,
+  getDeckSquadButtonLabel,
   hasPendingSquadUnlock,
   isDeckSquadUnlocked,
 } from '../lib/entitlements';
@@ -1047,6 +1048,8 @@ export function DashboardApp({
                             {(() => {
                               const squadUnlocked = isDeckSquadUnlocked(deck, entitlements);
                               const pendingSquad = hasPendingSquadUnlock(deck, pendingUnlocks);
+                              const squadLabel = getDeckSquadButtonLabel(deck, entitlements, pendingUnlocks);
+                              const isSharedDeck = squadLabel === 'Shared Deck';
                               return (
                                 <button
                                   type="button"
@@ -1070,11 +1073,13 @@ export function DashboardApp({
                                       ? 'bg-emerald-100 text-emerald-900 border border-emerald-200 opacity-90 cursor-default'
                                       : pendingSquad
                                         ? 'bg-amber-100 text-amber-900 border border-amber-300 hover:bg-amber-200'
-                                        : 'bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100'
+                                        : isSharedDeck
+                                          ? 'bg-sky-50 text-sky-800 border border-sky-200 hover:bg-sky-100'
+                                          : 'bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100'
                                   }`}
                                 >
                                   <Users className="w-3.5 h-3.5 shrink-0" />
-                                  {squadUnlocked ? 'Squad On' : pendingSquad ? 'Retry Squad' : 'Squad Pass'}
+                                  {squadLabel}
                                 </button>
                               );
                             })()}

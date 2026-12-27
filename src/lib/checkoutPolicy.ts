@@ -25,6 +25,7 @@ const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
  * (or unit tests running without a browser window in non-production mode).
  */
 export function getCheckoutMode(env?: CheckoutEnv): CheckoutMode {
+  if (import.meta.env.PROD) return 'disabled';
   const isProd = env?.isProd ?? Boolean(import.meta.env.PROD);
   const isDev = env?.isDev ?? Boolean(import.meta.env.DEV);
   const viteMode = env?.mode ?? import.meta.env.MODE ?? 'production';
@@ -94,6 +95,12 @@ export type CheckoutAttemptOutcome =
  * - Local dev only: performs a clearly labeled local-dev simulation without touching Pi SDK.
  */
 export function runCheckoutAttempt(input: CheckoutAttemptInput): CheckoutAttemptOutcome {
+  if (import.meta.env.PROD) {
+    return {
+      status: 'blocked',
+      message: CHECKOUT_UNAVAILABLE_MESSAGE,
+    };
+  }
   if (getCheckoutMode(input.env) !== 'dev_simulated') {
     return {
       status: 'blocked',
