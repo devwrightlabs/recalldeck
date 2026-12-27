@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, CheckCircle2, ChevronDown, ChevronUp, MessageSquareHeart, ShieldCheck } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
+import { saveFeedback } from '../lib/storage';
 
 const TOPICS = ['Study Mode Idea', 'Bug Report', 'Pi Checkout Help', 'Deck Import'];
 
@@ -36,14 +37,9 @@ export function SupportPage() {
     }
     setError(null);
     const id = `RD-SUP-${Date.now().toString(36).toUpperCase().slice(-5)}`;
-    try {
-      const existing = JSON.parse(localStorage.getItem('recalldeck_feedback_v1') || '[]') as unknown[];
-      localStorage.setItem(
-        'recalldeck_feedback_v1',
-        JSON.stringify([{ id, topic, message: trimmed, at: Date.now() }, ...existing].slice(0, 20)),
-      );
-    } catch {
-      // ignore storage error
+    if (!saveFeedback({ id, topic, message: trimmed, at: Date.now() })) {
+      setError('Your feedback could not be saved on this device. Storage may be full. Please copy your message and try again later.');
+      return;
     }
     setTicketId(id);
     setMessage('');

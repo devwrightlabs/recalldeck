@@ -5,6 +5,7 @@ import {
   Award,
   BookOpen,
   Calendar,
+  ClipboardCheck,
   Check,
   Copy,
   FileText,
@@ -25,6 +26,11 @@ import { BrandMark } from '../components/BrandMark';
 import { MasteryHeatmap } from '../components/MasteryHeatmap';
 import { PegPayCheckoutModal } from '../components/PegPayCheckoutModal';
 import { StudySession } from '../components/StudySession';
+import { PracticeTest } from '../components/PracticeTest';
+import { DeckImportPanel } from '../components/DeckImportPanel';
+import { applyMissesToFsrs } from '../lib/practiceTest';
+import { importedCardsToDeck } from '../lib/deckImport';
+import { buildCramSheetHtml } from '../lib/cramSheet';
 import { computeDeckMastery, createNewCardSchedule, isCardDue } from '../lib/fsrs';
 import { draftsToFlashcards, parseStudyNotes, SAMPLE_LECTURE_NOTES } from '../lib/notesParser';
 import {
@@ -41,13 +47,14 @@ import {
   loadDecks,
   loadEntitlements,
   loadStudyLog,
-  saveDecks,
+  commitDecks,
   saveEntitlements,
   saveStudyLog,
   todayKey,
 } from '../lib/storage';
 import { shareMasteryCertificate } from '../lib/certificateShare';
 import {
+  SQUAD_MAX_PAYLOAD_CHARS,
   buildSquadShareLink,
   classifySquadInput,
   decodeSquadPayload,
@@ -77,7 +84,8 @@ interface DashboardAppProps {
 
 export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
   const [tab, setTab] = useState<Tab>('decks');
-  const [decks, setDecks] = useState<Deck[]>(() => loadDecks());
+  const [decks, setDecksState] = useState<Deck[]>(() => loadDecks());
+  const decksRef = useRef<Deck[]>(decks);
   const [entitlements, setEntitlements] = useState<UserEntitlements>(() => loadEntitlements());
   const [studyLog, setStudyLog] = useState<StudyLogMap>(() => loadStudyLog());
   const [activeDeckId, setActiveDeckId] = useState<string | null>(null);
@@ -103,7 +111,10 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
   // Join Study-Squad code input
   const [squadInput, setSquadInput] = useState('');
   const [squadLinkFallback, setSquadLinkFallback] = useState<{ deckId: string; link: string } | null>(null);
+  const [squadShareNotice, setSquadShareNotice] = useState<{ deckId: string; text: string; tone: 'warn' | 'error' } | null>(null);
+  const [practiceDeckId, setPracticeDeckId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -123,17 +134,33 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     void loadQuotes();
   }, [loadQuotes]);
 
-  useEffect(() => {
-    saveDecks(decks);
-  }, [decks]);
+  // Decks, entitlements, and the study log are written synchronously by the commit helpers below,
+  // before the UI changes, so a failed write (for example full storage) never shows as saved.
 
-  useEffect(() => {
-    saveEntitlements(entitlements);
-  }, [entitlements]);
+  /** Write the next deck list first; only update the screen if the write succeeded. */
+  const setDecks = (update: Deck[] | ((prev: Deck[]) => Deck[])): boolean => {
+    const result = commitDecks(decksRef.current, update);
+    if (!result.ok) {
+      setStorageError(result.error);
+      return false;
+    }
+    decksRef.current = result.decks;
+    setDecksState(result.decks);
+    setStorageError(null);
+    return true;
+  };
 
-  useEffect(() => {
-    saveStudyLog(studyLog);
-  }, [studyLog]);
+  const commitEntitlements = (update: (prev: UserEntitlements) => UserEntitlements): boolean => {
+    const next = update(entitlements);
+    if (!saveEntitlements(next)) {
+      setStorageError(
+        'Could not save your pass or certificate on this device. Storage may be full, so this change was not kept.',
+      );
+      return false;
+    }
+    setEntitlements(next);
+    return true;
+  };
 
   const hasPaidPass =
     entitlements.tier === 'exam_pack' || entitlements.tier === 'term_pass';
@@ -143,6 +170,26 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     [decks, activeDeckId],
   );
 
+  const practiceDeck = useMemo(
+    () => decks.find((d) => d.id === practiceDeckId) ?? null,
+    [decks, practiceDeckId],
+  );
+
+  const handleDownloadCramSheet = (deck: Deck) => {
+    if (deck.cards.length === 0) {
+      showToast('Add at least one card before making a cram sheet.');
+      return;
+    }
+    const blob = new Blob([buildCramSheetHtml(deck)], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (deck.shareCode || 'deck').toLowerCase() + '-cram-sheet.html';
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Cram sheet downloaded — weakest and due cards first. Print it or open it to study.');
+  };
+
   const parsedDrafts = useMemo(() => parseStudyNotes(notesInput), [notesInput]);
 
   const totalDue = useMemo(
@@ -151,7 +198,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
   );
 
   const handleRateCard = useCallback((deckId: string, cardId: string, updatedCard: Flashcard) => {
-    setDecks((prev) =>
+    const saved = setDecks((prev) =>
       prev.map((d) =>
         d.id === deckId
           ? {
@@ -162,9 +209,13 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
           : d,
       ),
     );
+    if (!saved) return;
     const k = todayKey();
-    setStudyLog((prev) => ({ ...prev, [k]: (prev[k] ?? 0) + 1 }));
-  }, []);
+    const nextLog = { ...studyLog, [k]: (studyLog[k] ?? 0) + 1 };
+    if (saveStudyLog(nextLog)) setStudyLog(nextLog);
+    else setStorageError('Your card review was saved, but today\'s study count could not be saved. Storage may be full.');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studyLog]);
 
   const handleCreateDeck = (e: React.FormEvent) => {
     e.preventDefault();
@@ -185,7 +236,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
       updatedAt: now,
       cards: draftsToFlashcards(parsedDrafts, now),
     };
-    setDecks((prev) => [created, ...prev]);
+    if (!setDecks((prev) => [created, ...prev])) return;
     setNewTitle('');
     setNewSubject('');
     setNewExamDate('');
@@ -195,7 +246,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     showToast(`Created "${created.title}" with ${created.cards.length} cards!`);
   };
 
-  const importSharedSquadDeck = (shared: SquadSharedDeck) => {
+  const importSharedSquadDeck = (shared: SquadSharedDeck): boolean => {
     const duplicate = decks.find(
       (d) =>
         d.title === shared.title &&
@@ -206,15 +257,16 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
       setActiveDeckId(duplicate.id);
       setTab('decks');
       showToast(`You already have "${duplicate.title}" — opened it.`);
-      return;
+      return true;
     }
     const imported = squadDeckToLocalDeck(shared, () => createNewCardSchedule(), Date.now());
-    setDecks((prev) => [imported, ...prev]);
+    if (!setDecks((prev) => [imported, ...prev])) return false;
     setActiveDeckId(imported.id);
     setTab('decks');
     showToast(
       `Imported "${imported.title}" from ${imported.authorHandle} — ${imported.cards.length} cards${shared.truncated ? ' (link was capped)' : ''}!`,
     );
+    return true;
   };
 
   const importSquadPayload = async (payload: string): Promise<boolean> => {
@@ -223,8 +275,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
       showToast(result.error);
       return false;
     }
-    importSharedSquadDeck(result.deck);
-    return true;
+    return importSharedSquadDeck(result.deck);
   };
 
   const handleJoinSquad = (e: React.FormEvent) => {
@@ -275,11 +326,24 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
   }, [decks]);
 
   const handleShareSquadLink = async (deck: Deck) => {
+    setSquadShareNotice(null);
     if (deck.cards.length === 0) {
       showToast('Add at least one card before sharing this deck.');
       return;
     }
     const { payload, includedCards, truncated } = await encodeSquadDeck(deck);
+    const shareableCards = deck.cards.filter((c) => (c.front || '').trim() || (c.back || '').trim()).length;
+    if (!payload || includedCards === 0 || payload.length > SQUAD_MAX_PAYLOAD_CHARS) {
+      setSquadShareNotice({
+        deckId: deck.id,
+        tone: 'error',
+        text: 'This deck could not be shared as a link because even one card is too long for a share link (24,000-character cap). Shorten the longest cards, or export Anki TSV instead.',
+      });
+      return;
+    }
+    const trimNotice = truncated
+      ? `Trimmed to fit share link: ${includedCards} of ${shareableCards} cards are in this link (limit 300 cards / 24,000 characters). Split the deck to share the rest.`
+      : null;
     const link = buildSquadShareLink(payload);
     const text = `Study "${deck.title}" with me on RecallDeck — ${includedCards} cards`;
     let outcome: 'shared' | 'copied' | 'cancelled' | 'failed' = 'failed';
@@ -300,6 +364,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
       }
     }
     if (outcome === 'cancelled') return;
+    if (trimNotice) setSquadShareNotice({ deckId: deck.id, tone: 'warn', text: trimNotice });
     if (outcome === 'failed') {
       setSquadLinkFallback({ deckId: deck.id, link });
       showToast('Copy the Squad Share Link below to send it to your squad.');
@@ -307,7 +372,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     }
     setSquadLinkFallback(null);
     showToast(
-      `${outcome === 'shared' ? 'Shared' : 'Copied'} Squad Share Link for "${deck.title}" (${includedCards} cards${truncated ? ', link capped' : ''})`,
+      trimNotice ?? `${outcome === 'shared' ? 'Shared' : 'Copied'} Squad Share Link for "${deck.title}" (${includedCards} cards${truncated ? ', link capped' : ''})`,
     );
   };
 
@@ -367,11 +432,12 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     const now = Date.now();
     if (result.sku === 'exam_pack' || result.sku === 'term_pass') {
       const days = result.sku === 'term_pass' ? 120 : 30;
-      setEntitlements((prev) => ({
+      const saved = commitEntitlements((prev) => ({
         ...prev,
         tier: result.sku as 'exam_pack' | 'term_pass',
         expiresAt: now + days * 86_400_000,
       }));
+      if (!saved) return;
       showToast(`${PEGPAY_ITEMS[result.sku].title} unlocked for ${days} days!`);
       return;
     }
@@ -388,7 +454,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
         cardCount: targetDeck.cards.length,
         issuedAt: now,
       });
-      setEntitlements((prev) => ({
+      const saved = commitEntitlements((prev) => ({
         ...prev,
         certificates: [
           {
@@ -406,6 +472,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
           ...prev.certificates,
         ],
       }));
+      if (!saved) return;
       setTab('pi');
       showToast('Pi-Verified Mastery Certificate stamped!');
       return;
@@ -414,13 +481,14 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     if (result.sku === 'squad_pass') {
       const targetDeck = checkoutReq?.deck ?? decks[0];
       if (!targetDeck) return;
-      setDecks((prev) =>
+      const deckSaved = setDecks((prev) =>
         prev.map((d) => (d.id === targetDeck.id ? { ...d, squadUnlocked: true } : d)),
       );
-      setEntitlements((prev) => ({
+      const saved = commitEntitlements((prev) => ({
         ...prev,
         unlockedSquadCodes: Array.from(new Set([targetDeck.shareCode, ...prev.unlockedSquadCodes])),
       }));
+      if (!saved || !deckSaved) return;
       showToast(`Study-Squad Pass unlocked for ${targetDeck.shareCode}!`);
       return;
     }
@@ -428,7 +496,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     if (result.sku === 'creator_tip') {
       const targetDeck = checkoutReq?.deck ?? decks[0];
       if (!targetDeck) return;
-      setEntitlements((prev) => ({
+      const saved = commitEntitlements((prev) => ({
         ...prev,
         tips: [
           {
@@ -443,6 +511,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
           ...prev.tips,
         ],
       }));
+      if (!saved) return;
       showToast(`Sent ${formatPiAmount(result.piTotal)} tip to ${targetDeck.authorHandle} via non-custodial direct Pi checkout!`);
     }
   };
@@ -490,6 +559,25 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
           </div>
         </header>
 
+        {/* Storage failure banner: shown when a save did not reach this device's storage */}
+        {storageError && (
+          <div
+            role="alert"
+            data-testid="storage-save-error"
+            className="mb-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-800 flex items-start justify-between gap-2"
+          >
+            <span>{storageError}</span>
+            <button
+              type="button"
+              onClick={() => setStorageError(null)}
+              aria-label="Dismiss storage warning"
+              className="min-h-[44px] min-w-[44px] -my-2 -mr-2 shrink-0 inline-flex items-center justify-center rounded-xl text-rose-700"
+            >
+              OK
+            </button>
+          </div>
+        )}
+
         {/* Toast banner */}
         {toast && (
           <div
@@ -500,8 +588,25 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
           </div>
         )}
 
-        {/* Active Study Session view */}
-        {activeDeck ? (
+        {/* Practice test view */}
+        {practiceDeck && !activeDeck ? (
+          <PracticeTest
+            deck={practiceDeck}
+            onApplyMisses={(deckId, missed) => {
+              let updated = 0;
+              const saved = setDecks((prev) =>
+                prev.map((d) => {
+                  if (d.id !== deckId) return d;
+                  const res = applyMissesToFsrs(d, missed);
+                  updated = res.updated;
+                  return res.deck;
+                }),
+              );
+              return saved ? updated : -1;
+            }}
+            onExit={() => setPracticeDeckId(null)}
+          />
+        ) : activeDeck ? (
           <StudySession
             deck={activeDeck}
             hasPaidPass={hasPaidPass}
@@ -741,6 +846,20 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                             </button>
                           </div>
 
+                          {squadShareNotice?.deckId === deck.id && (
+                            <p
+                              role={squadShareNotice.tone === 'error' ? 'alert' : 'status'}
+                              data-testid={`squad-share-notice-${deck.id}`}
+                              className={`rounded-xl border p-2 text-xs font-semibold ${
+                                squadShareNotice.tone === 'error'
+                                  ? 'border-rose-200 bg-rose-50 text-rose-800'
+                                  : 'border-amber-200 bg-amber-50 text-amber-900'
+                              }`}
+                            >
+                              {squadShareNotice.text}
+                            </p>
+                          )}
+
                           {squadLinkFallback?.deckId === deck.id && (
                             <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-2 space-y-1">
                               <label
@@ -758,6 +877,27 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                               />
                             </div>
                           )}
+
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setPracticeDeckId(deck.id)}
+                              data-testid={`practice-deck-${deck.id}`}
+                              className="min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50 px-2 text-xs font-bold text-indigo-800"
+                            >
+                              <ClipboardCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                              Practice Test
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadCramSheet(deck)}
+                              data-testid={`cram-sheet-${deck.id}`}
+                              className="min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2 text-xs font-bold text-slate-700"
+                            >
+                              <FileText className="w-3.5 h-3.5" aria-hidden="true" />
+                              Cram Sheet
+                            </button>
+                          </div>
 
                           {/* Quick Pi utility row */}
                           <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-slate-100">
@@ -814,6 +954,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
 
             {/* TAB 2: ONE-TAP NOTES-TO-DECK GENERATOR */}
             {tab === 'create' && (
+              <>
               <form onSubmit={handleCreateDeck} className="space-y-4">
                 <section className="rounded-3xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
                   <div>
@@ -913,6 +1054,16 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                   </section>
                 )}
               </form>
+              <DeckImportPanel
+                onImport={(title, subject, cards) => {
+                  const deck = importedCardsToDeck(title, subject, cards, '@' + session.username);
+                  if (!setDecks((prev) => [deck, ...prev])) return false;
+                  setTab('decks');
+                  showToast('Imported "' + deck.title + '" with ' + deck.cards.length + ' cards.');
+                  return true;
+                }}
+              />
+              </>
             )}
 
             {/* TAB 3: PI UTILITY HUB (PASSES, CERTIFICATES, STUDY SQUAD) */}

@@ -173,36 +173,62 @@ export function loadSession(): PiUserSession | null {
   }
 }
 
-export function saveSession(session: PiUserSession | null): void {
+/** Returns true only when the write (or removal) actually reached storage. */
+export function saveSession(session: PiUserSession | null): boolean {
   try {
     if (!session) localStorage.removeItem(KEYS.SESSION);
     else localStorage.setItem(KEYS.SESSION, JSON.stringify(session));
+    return true;
   } catch {
-    // ignore
+    return false;
   }
 }
 
 export function loadDecks(): Deck[] {
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(KEYS.DECKS);
+    raw = localStorage.getItem(KEYS.DECKS);
     if (raw) {
       const parsed = JSON.parse(raw) as Deck[];
       if (Array.isArray(parsed)) return parsed;
     }
   } catch {
-    // ignore
+    // Unreadable stored data: show starters in memory but never overwrite what is stored.
+    return createStarterDecks();
   }
   const starters = createStarterDecks();
-  saveDecks(starters);
+  if (!raw) saveDecks(starters);
   return starters;
 }
 
-export function saveDecks(decks: Deck[]): void {
+/**
+ * Persist decks. Returns true only when the write succeeded.
+ * On failure (for example a QuotaExceededError) the previously stored decks are left untouched,
+ * because localStorage.setItem is atomic: a failed write does not change the stored value.
+ */
+export function saveDecks(decks: Deck[]): boolean {
   try {
     localStorage.setItem(KEYS.DECKS, JSON.stringify(decks));
+    return true;
   } catch {
-    // ignore
+    return false;
   }
+}
+
+export const DECK_SAVE_FAILED_MESSAGE =
+  'Could not save your decks on this device. Storage may be full. Nothing was changed, and your existing decks are still saved. Delete a deck you no longer need, then try again.';
+
+/**
+ * Compute the next deck list and write it before anything is shown as saved.
+ * On a failed write the caller keeps `existing` unchanged.
+ */
+export function commitDecks(
+  existing: Deck[],
+  update: Deck[] | ((prev: Deck[]) => Deck[]),
+): { ok: true; decks: Deck[] } | { ok: false; decks: Deck[]; error: string } {
+  const next = typeof update === 'function' ? update(existing) : update;
+  if (!saveDecks(next)) return { ok: false, decks: existing, error: DECK_SAVE_FAILED_MESSAGE };
+  return { ok: true, decks: next };
 }
 
 export function loadEntitlements(): UserEntitlements {
@@ -220,11 +246,12 @@ export function loadEntitlements(): UserEntitlements {
   };
 }
 
-export function saveEntitlements(ent: UserEntitlements): void {
+export function saveEntitlements(ent: UserEntitlements): boolean {
   try {
     localStorage.setItem(KEYS.ENTITLEMENTS, JSON.stringify(ent));
+    return true;
   } catch {
-    // ignore
+    return false;
   }
 }
 
@@ -240,10 +267,23 @@ export function loadStudyLog(): StudyLogMap {
   return starter;
 }
 
-export function saveStudyLog(log: StudyLogMap): void {
+export function saveStudyLog(log: StudyLogMap): boolean {
   try {
     localStorage.setItem(KEYS.STUDY_LOG, JSON.stringify(log));
+    return true;
   } catch {
-    // ignore
+    return false;
+  }
+}
+
+/** Save support feedback. Returns false when it could not be stored. */
+export function saveFeedback(entry: unknown): boolean {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(KEYS.FEEDBACK) || '[]') as unknown;
+    const existing = Array.isArray(parsed) ? parsed : [];
+    localStorage.setItem(KEYS.FEEDBACK, JSON.stringify([entry, ...existing].slice(0, 20)));
+    return true;
+  } catch {
+    return false;
   }
 }
