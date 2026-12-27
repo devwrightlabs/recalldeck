@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -25,7 +25,7 @@ import { BrandMark } from '../components/BrandMark';
 import { MasteryHeatmap } from '../components/MasteryHeatmap';
 import { PegPayCheckoutModal } from '../components/PegPayCheckoutModal';
 import { StudySession } from '../components/StudySession';
-import { computeDeckMastery, isCardDue } from '../lib/fsrs';
+import { computeDeckMastery, createNewCardSchedule, isCardDue } from '../lib/fsrs';
 import { draftsToFlashcards, parseStudyNotes, SAMPLE_LECTURE_NOTES } from '../lib/notesParser';
 import {
   buildExamIcs,
@@ -47,6 +47,16 @@ import {
   todayKey,
 } from '../lib/storage';
 import { shareMasteryCertificate } from '../lib/certificateShare';
+import {
+  buildSquadShareLink,
+  classifySquadInput,
+  decodeSquadPayload,
+  encodeSquadDeck,
+  readSquadPayloadFromLocation,
+  squadDeckToLocalDeck,
+  SQUAD_LEGACY_UNKNOWN_MESSAGE,
+  type SquadSharedDeck,
+} from '../lib/squadShare';
 import type {
   Deck,
   MasteryCertificate,
@@ -92,6 +102,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
 
   // Join Study-Squad code input
   const [squadInput, setSquadInput] = useState('');
+  const [squadLinkFallback, setSquadLinkFallback] = useState<{ deckId: string; link: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -184,37 +195,121 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     showToast(`Created "${created.title}" with ${created.cards.length} cards!`);
   };
 
-  const handleJoinSquad = (e: React.FormEvent) => {
-    e.preventDefault();
-    const code = squadInput.trim().toUpperCase();
-    if (!code.startsWith('RD-') || code.length < 6) {
-      showToast('Enter a valid Study-Squad code like RD-ANAT-7K2P.');
+  const importSharedSquadDeck = (shared: SquadSharedDeck) => {
+    const duplicate = decks.find(
+      (d) =>
+        d.title === shared.title &&
+        d.cards.length === shared.cards.length &&
+        d.cards.every((c, i) => c.front === shared.cards[i].front && c.back === shared.cards[i].back),
+    );
+    if (duplicate) {
+      setActiveDeckId(duplicate.id);
+      setTab('decks');
+      showToast(`You already have "${duplicate.title}" — opened it.`);
       return;
     }
-    const existing = decks.find((d) => d.shareCode.toUpperCase() === code);
+    const imported = squadDeckToLocalDeck(shared, () => createNewCardSchedule(), Date.now());
+    setDecks((prev) => [imported, ...prev]);
+    setActiveDeckId(imported.id);
+    setTab('decks');
+    showToast(
+      `Imported "${imported.title}" from ${imported.authorHandle} — ${imported.cards.length} cards${shared.truncated ? ' (link was capped)' : ''}!`,
+    );
+  };
+
+  const importSquadPayload = async (payload: string): Promise<boolean> => {
+    const result = await decodeSquadPayload(payload);
+    if (!result.ok) {
+      showToast(result.error);
+      return false;
+    }
+    importSharedSquadDeck(result.deck);
+    return true;
+  };
+
+  const handleJoinSquad = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = classifySquadInput(squadInput);
+    if (parsed.kind === 'empty' || parsed.kind === 'invalid') {
+      showToast('Paste a Squad Share Link, or enter a Study-Squad code like RD-ANAT-7K2P.');
+      return;
+    }
+    if (parsed.kind === 'link') {
+      void importSquadPayload(parsed.payload).then((ok) => {
+        if (ok) setSquadInput('');
+      });
+      return;
+    }
+    // Legacy short squad codes: open a deck you already have; never fabricate sample cards.
+    const existing = decks.find((d) => d.shareCode.toUpperCase() === parsed.code);
     if (existing) {
       setActiveDeckId(existing.id);
       setSquadInput('');
       showToast(`Opened shared deck ${existing.title}`);
       return;
     }
-    const now = Date.now();
-    const imported: Deck = {
-      id: `squad-${now}`,
-      title: `Shared Squad Deck (${code})`,
-      subject: 'Class Study Squad',
-      authorHandle: '@classmate_pi',
-      shareCode: code,
-      squadUnlocked: true,
-      createdAt: now,
-      updatedAt: now,
-      cards: draftsToFlashcards(parseStudyNotes(SAMPLE_LECTURE_NOTES).slice(0, 4), now),
-    };
-    setDecks((prev) => [imported, ...prev]);
-    setSquadInput('');
-    showToast(`Joined Study Squad ${code} — 4 cards ready!`);
+    showToast(SQUAD_LEGACY_UNKNOWN_MESSAGE);
   };
 
+  // Open a Squad Share Link (…/#squad=<payload>) and import the classmate's actual deck.
+  const squadLinkHandled = useRef<string | null>(null);
+  useEffect(() => {
+    const consume = () => {
+      const payload = readSquadPayloadFromLocation(window.location);
+      if (!payload || squadLinkHandled.current === payload) return;
+      squadLinkHandled.current = payload;
+      void importSquadPayload(payload).finally(() => {
+        try {
+          const url = new URL(window.location.href);
+          url.hash = '';
+          window.history.replaceState(null, '', url.pathname + url.search);
+        } catch {
+          // ignore history errors
+        }
+      });
+    };
+    consume();
+    window.addEventListener('hashchange', consume);
+    return () => window.removeEventListener('hashchange', consume);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [decks]);
+
+  const handleShareSquadLink = async (deck: Deck) => {
+    if (deck.cards.length === 0) {
+      showToast('Add at least one card before sharing this deck.');
+      return;
+    }
+    const { payload, includedCards, truncated } = await encodeSquadDeck(deck);
+    const link = buildSquadShareLink(payload);
+    const text = `Study "${deck.title}" with me on RecallDeck — ${includedCards} cards`;
+    let outcome: 'shared' | 'copied' | 'cancelled' | 'failed' = 'failed';
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title: `RecallDeck: ${deck.title}`, text, url: link });
+        outcome = 'shared';
+      } catch (err) {
+        if ((err as { name?: string } | null)?.name === 'AbortError') outcome = 'cancelled';
+      }
+    }
+    if (outcome === 'failed' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(`${text}\n${link}`);
+        outcome = 'copied';
+      } catch {
+        outcome = 'failed';
+      }
+    }
+    if (outcome === 'cancelled') return;
+    if (outcome === 'failed') {
+      setSquadLinkFallback({ deckId: deck.id, link });
+      showToast('Copy the Squad Share Link below to send it to your squad.');
+      return;
+    }
+    setSquadLinkFallback(null);
+    showToast(
+      `${outcome === 'shared' ? 'Shared' : 'Copied'} Squad Share Link for "${deck.title}" (${includedCards} cards${truncated ? ', link capped' : ''})`,
+    );
+  };
 
   const [shareFeedback, setShareFeedback] = useState<Record<string, 'Shared' | 'Copied'>>({});
 
@@ -485,8 +580,8 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                     type="text"
                     value={squadInput}
                     onChange={(e) => setSquadInput(e.target.value)}
-                    placeholder="Join Study-Squad code (RD-…)"
-                    aria-label="Study-Squad deck code"
+                    placeholder="Paste Squad Share Link or code"
+                    aria-label="Squad Share Link or Study-Squad code"
                     className="min-h-[44px] flex-1 min-w-0 rounded-xl bg-slate-50 border border-slate-200 px-3 text-xs font-medium text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none"
                   />
                   <button
@@ -627,6 +722,15 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                             </button>
                             <button
                               type="button"
+                              onClick={() => void handleShareSquadLink(deck)}
+                              aria-label={`Share Squad Link for ${deck.title}`}
+                              data-testid={`share-squad-${deck.id}`}
+                              className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                            >
+                              <Share2 className="w-4 h-4" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
                               onClick={() =>
                                 setDecks((prev) => prev.filter((item) => item.id !== deck.id))
                               }
@@ -636,6 +740,24 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                               <Trash2 className="w-4 h-4" />
                             </button>
                           </div>
+
+                          {squadLinkFallback?.deckId === deck.id && (
+                            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-2 space-y-1">
+                              <label
+                                htmlFor={`squad-link-${deck.id}`}
+                                className="block text-xs font-semibold text-emerald-900"
+                              >
+                                Squad Share Link ({deck.cards.length} cards)
+                              </label>
+                              <input
+                                id={`squad-link-${deck.id}`}
+                                readOnly
+                                value={squadLinkFallback.link}
+                                onFocus={(e) => e.currentTarget.select()}
+                                className="min-h-[44px] w-full min-w-0 rounded-lg border border-emerald-200 bg-white px-2 text-xs text-slate-800"
+                              />
+                            </div>
+                          )}
 
                           {/* Quick Pi utility row */}
                           <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-slate-100">

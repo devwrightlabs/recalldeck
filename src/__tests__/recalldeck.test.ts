@@ -23,6 +23,18 @@ import {
 } from '../lib/pegpay';
 import { computeStreak, createStarterDecks, todayKey } from '../lib/storage';
 import { buildCertificateShareText, shareMasteryCertificate } from '../lib/certificateShare';
+import {
+  buildSquadShareLink,
+  classifySquadInput,
+  decodeSquadPayload,
+  encodeSquadDeck,
+  extractSquadPayload,
+  readSquadPayloadFromLocation,
+  squadDeckToLocalDeck,
+  SQUAD_MAX_CARDS,
+  SQUAD_MAX_PAYLOAD_CHARS,
+} from '../lib/squadShare';
+import type { Deck } from '../lib/types';
 
 describe('FSRS-lite spaced repetition scheduler', () => {
   it('schedules new cards cleanly across all 4 ratings', () => {
@@ -280,5 +292,114 @@ describe('Pi-Verified Mastery Certificate sharing', () => {
     });
     expect(outcome).toBe('cancelled');
     expect(copied).toBe(false);
+  });
+});
+
+describe('Study-Squad Share Links carry the actual deck', () => {
+  const schedule = () => ({ state: 'new' as const, stability: 0, difficulty: 5, reps: 0, lapses: 0, dueAt: 0 });
+  const deck: Deck = {
+    id: 'deck-bio',
+    title: 'Biology Midterm — Cells & DNA',
+    subject: 'Biology 201',
+    authorHandle: '@maya_pi',
+    shareCode: 'RD-BIOL-9Q2X',
+    createdAt: 1,
+    updatedAt: 1,
+    cards: [
+      { id: 'c1', front: 'What is the {{c1::mitochondria}}?', back: 'Powerhouse of the cell', kind: 'cloze', schedule: schedule() },
+      { id: 'c2', front: 'DNA bases', back: 'Adenine, thymine, cytosine, guanine — π not used', kind: 'basic', schedule: schedule() },
+      { id: 'c3', front: 'Ribosome', back: 'Builds proteins 🧬', kind: 'basic', schedule: schedule() },
+    ],
+  };
+
+  it('round-trips title, subject, author, code, and every card through a URL-safe payload', async () => {
+    const { payload, includedCards, truncated } = await encodeSquadDeck(deck);
+    expect(includedCards).toBe(3);
+    expect(truncated).toBe(false);
+    expect(payload).toMatch(/^[01][A-Za-z0-9_-]+$/);
+    const link = buildSquadShareLink(payload);
+    expect(link.startsWith('https://recalldeck-app.pages.dev/#squad=')).toBe(true);
+    const extracted = extractSquadPayload(link);
+    expect(extracted).toBe(payload);
+    const decoded = await decodeSquadPayload(extracted!);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) return;
+    expect(decoded.deck.title).toBe(deck.title);
+    expect(decoded.deck.subject).toBe(deck.subject);
+    expect(decoded.deck.authorHandle).toBe(deck.authorHandle);
+    expect(decoded.deck.shareCode).toBe(deck.shareCode);
+    expect(decoded.deck.cards.map((c) => [c.front, c.back, c.kind])).toEqual(
+      deck.cards.map((c) => [c.front, c.back, c.kind]),
+    );
+  });
+
+  it('imports the classmate\'s actual deck instead of sample cards', async () => {
+    const { payload } = await encodeSquadDeck(deck);
+    const decoded = await decodeSquadPayload(payload);
+    if (!decoded.ok) throw new Error('decode failed');
+    const imported = squadDeckToLocalDeck(decoded.deck, schedule, 1234);
+    expect(imported.title).toBe('Biology Midterm — Cells & DNA');
+    expect(imported.cards).toHaveLength(3);
+    expect(imported.cards[2].back).toBe('Builds proteins 🧬');
+    expect(imported.cards[0].kind).toBe('cloze');
+    expect(imported.id).not.toBe(deck.id);
+    expect(imported.cards[0].id).not.toBe('c1');
+    expect(imported.title).not.toMatch(/Shared Squad Deck/);
+  });
+
+  it('decodes uncompressed payloads and classifies pasted links vs legacy codes', async () => {
+    const json = JSON.stringify({ v: 1, t: 'Plain', s: '', a: '', c: 'RD-PLAI-1111', k: [['Q', 'A', 0]] });
+    const b64 = Buffer.from(json, 'utf8').toString('base64url');
+    const decoded = await decodeSquadPayload('0' + b64);
+    expect(decoded.ok).toBe(true);
+    if (decoded.ok) {
+      expect(decoded.deck.subject).toBe('Class Study Squad');
+      expect(decoded.deck.cards[0]).toEqual({ front: 'Q', back: 'A', kind: 'basic' });
+    }
+    expect(classifySquadInput('https://recalldeck-app.pages.dev/#squad=1abcDEF_-9')).toEqual({ kind: 'link', payload: '1abcDEF_-9' });
+    expect(classifySquadInput('rd-anat-7k2p')).toEqual({ kind: 'legacy', code: 'RD-ANAT-7K2P' });
+    expect(classifySquadInput('   ')).toEqual({ kind: 'empty' });
+    expect(classifySquadInput('hello')).toEqual({ kind: 'invalid' });
+    expect(readSquadPayloadFromLocation({ hash: '#squad=1abc', search: '' })).toBe('1abc');
+  });
+
+  it('rejects corrupted, truncated, and empty payloads with a clear message', async () => {
+    for (const bad of ['', '1', '1!!!!', '9abcdef', '1' + Buffer.from('not deflate').toString('base64url'), '0' + Buffer.from('{"v":2}').toString('base64url')]) {
+      const res = await decodeSquadPayload(bad);
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error.length).toBeGreaterThan(10);
+    }
+    const { payload } = await encodeSquadDeck(deck);
+    const chopped = await decodeSquadPayload(payload.slice(0, Math.floor(payload.length * 0.6)));
+    expect(chopped.ok).toBe(false);
+    const empty = await decodeSquadPayload('0' + Buffer.from(JSON.stringify({ v: 1, t: 'Empty', k: [] })).toString('base64url'));
+    expect(empty.ok).toBe(false);
+    if (!empty.ok) expect(empty.error).toMatch(/no cards/);
+  });
+
+  it('caps very large decks so the link stays within the size guard', async () => {
+    const big: Deck = {
+      ...deck,
+      cards: Array.from({ length: 900 }, (_, i) => ({
+        id: 'b' + i,
+        front: 'Question ' + i + ' ' + Math.random().toString(36).repeat(20),
+        back: 'Answer ' + i + ' ' + Math.random().toString(36).repeat(20),
+        kind: 'basic' as const,
+        schedule: schedule(),
+      })),
+    };
+    const { payload, includedCards, truncated } = await encodeSquadDeck(big);
+    expect(truncated).toBe(true);
+    expect(includedCards).toBeLessThanOrEqual(SQUAD_MAX_CARDS);
+    expect(includedCards).toBeGreaterThan(0);
+    expect(payload.length).toBeLessThanOrEqual(SQUAD_MAX_PAYLOAD_CHARS);
+    const decoded = await decodeSquadPayload(payload);
+    expect(decoded.ok).toBe(true);
+    if (decoded.ok) {
+      expect(decoded.deck.cards).toHaveLength(includedCards);
+      expect(decoded.deck.cards[0].front.startsWith('Question 0 ')).toBe(true);
+    }
+    const tooLong = await decodeSquadPayload('0' + 'A'.repeat(SQUAD_MAX_PAYLOAD_CHARS + 3000));
+    expect(tooLong.ok).toBe(false);
   });
 });
