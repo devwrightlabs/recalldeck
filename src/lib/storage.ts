@@ -326,11 +326,6 @@ function legacyProgressKey(scope: string): string {
   return `${KEYS.LEGACY_MERGE_PROGRESS}::${scope}`;
 }
 
-function readLegacyProgress(scope: string): LegacyMergeProgress {
-  const res = readLegacyProgressChecked(scope);
-  return res.ok ? res.progress : { scope, done: [], written: {} };
-}
-
 function readLegacyProgressChecked(scope: string): { ok: true; progress: LegacyMergeProgress } | { ok: false } {
   const empty: LegacyMergeProgress = { scope, done: [], written: {} };
   let raw: string | null;
@@ -341,18 +336,25 @@ function readLegacyProgressChecked(scope: string): { ok: true; progress: LegacyM
   }
   try {
     if (!raw) return { ok: true, progress: empty };
+    // A stored record that cannot be understood is corrupt, not empty. Treating it as empty
+    // would forget which parts were already merged and could merge finished parts again.
     const parsed = JSON.parse(raw) as Partial<LegacyMergeProgress> | null;
-    if (!parsed || parsed.scope !== scope) return { ok: true, progress: empty };
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false };
+    if (parsed.scope !== scope) return { ok: false };
+    if (!Array.isArray(parsed.done)) return { ok: false };
+    if (parsed.written !== undefined && (!parsed.written || typeof parsed.written !== 'object' || Array.isArray(parsed.written))) {
+      return { ok: false };
+    }
     return {
       ok: true,
       progress: {
         scope,
-        done: Array.isArray(parsed.done) ? parsed.done.filter((p): p is LegacyPart => LEGACY_PARTS.includes(p as LegacyPart)) : [],
-        written: parsed.written && typeof parsed.written === 'object' ? parsed.written : {},
+        done: parsed.done.filter((p): p is LegacyPart => LEGACY_PARTS.includes(p as LegacyPart)),
+        written: parsed.written ?? {},
       },
     };
   } catch {
-    return { ok: true, progress: empty };
+    return { ok: false };
   }
 }
 
@@ -590,18 +592,32 @@ function mergeLegacyPartsWithProgress(scope: string, user: UserScopeInput): bool
 }
 
 
-/** True when an earlier partial merge already finished this part for this user. */
+/**
+ * True when an earlier partial merge already finished this part for this user.
+ * Also true when the progress record is unreadable or corrupt, so the fallback paths
+ * stop instead of merging a part that may already have been merged.
+ */
 function legacyPartAlreadyMerged(user: UserScopeInput, part: LegacyPart): boolean {
   const scope = getUserStorageScope(user);
   if (!scope) return false;
-  return readLegacyProgress(scope).done.includes(part);
+  const res = readLegacyProgressChecked(scope);
+  if (!res.ok) return true;
+  return res.progress.done.includes(part);
 }
 
 /** Record that a fallback path merged this part, so a later retry does not merge it again. */
 function noteLegacyPartMerged(user: UserScopeInput, part: LegacyPart): void {
   const scope = getUserStorageScope(user);
   if (!scope) return;
-  const progress = readLegacyProgress(scope);
+  const res = readLegacyProgressChecked(scope);
+  if (!res.ok) {
+    // Never overwrite a corrupt or unreadable progress record with a fresh one, which would
+    // drop the record of other finished parts. Retire this part's legacy copy instead, so a
+    // later retry cannot merge it again.
+    retireLegacyPart(part);
+    return;
+  }
+  const progress = res.progress;
   if (!progress.done.includes(part)) progress.done.push(part);
   if (!writeLegacyProgress(progress)) retireLegacyPart(part);
 }
