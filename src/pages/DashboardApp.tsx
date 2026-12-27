@@ -5,6 +5,7 @@ import {
   Award,
   BookOpen,
   Calendar,
+  ClipboardCheck,
   Check,
   Copy,
   FileText,
@@ -25,6 +26,11 @@ import { BrandMark } from '../components/BrandMark';
 import { MasteryHeatmap } from '../components/MasteryHeatmap';
 import { PegPayCheckoutModal } from '../components/PegPayCheckoutModal';
 import { StudySession } from '../components/StudySession';
+import { PracticeTest } from '../components/PracticeTest';
+import { DeckImportPanel } from '../components/DeckImportPanel';
+import { applyMissesToFsrs } from '../lib/practiceTest';
+import { importedCardsToDeck } from '../lib/deckImport';
+import { buildCramSheetHtml } from '../lib/cramSheet';
 import { computeDeckMastery, createNewCardSchedule, isCardDue } from '../lib/fsrs';
 import { draftsToFlashcards, parseStudyNotes, SAMPLE_LECTURE_NOTES } from '../lib/notesParser';
 import {
@@ -48,6 +54,7 @@ import {
 } from '../lib/storage';
 import { shareMasteryCertificate } from '../lib/certificateShare';
 import {
+  SQUAD_MAX_PAYLOAD_CHARS,
   buildSquadShareLink,
   classifySquadInput,
   decodeSquadPayload,
@@ -103,6 +110,8 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
   // Join Study-Squad code input
   const [squadInput, setSquadInput] = useState('');
   const [squadLinkFallback, setSquadLinkFallback] = useState<{ deckId: string; link: string } | null>(null);
+  const [squadShareNotice, setSquadShareNotice] = useState<{ deckId: string; text: string; tone: 'warn' | 'error' } | null>(null);
+  const [practiceDeckId, setPracticeDeckId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -142,6 +151,26 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     () => decks.find((d) => d.id === activeDeckId) ?? null,
     [decks, activeDeckId],
   );
+
+  const practiceDeck = useMemo(
+    () => decks.find((d) => d.id === practiceDeckId) ?? null,
+    [decks, practiceDeckId],
+  );
+
+  const handleDownloadCramSheet = (deck: Deck) => {
+    if (deck.cards.length === 0) {
+      showToast('Add at least one card before making a cram sheet.');
+      return;
+    }
+    const blob = new Blob([buildCramSheetHtml(deck)], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (deck.shareCode || 'deck').toLowerCase() + '-cram-sheet.html';
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Cram sheet downloaded — weakest and due cards first. Print it or open it to study.');
+  };
 
   const parsedDrafts = useMemo(() => parseStudyNotes(notesInput), [notesInput]);
 
@@ -275,11 +304,24 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
   }, [decks]);
 
   const handleShareSquadLink = async (deck: Deck) => {
+    setSquadShareNotice(null);
     if (deck.cards.length === 0) {
       showToast('Add at least one card before sharing this deck.');
       return;
     }
     const { payload, includedCards, truncated } = await encodeSquadDeck(deck);
+    const shareableCards = deck.cards.filter((c) => (c.front || '').trim() || (c.back || '').trim()).length;
+    if (!payload || includedCards === 0 || payload.length > SQUAD_MAX_PAYLOAD_CHARS) {
+      setSquadShareNotice({
+        deckId: deck.id,
+        tone: 'error',
+        text: 'This deck could not be shared as a link because even one card is too long for a share link (24,000-character cap). Shorten the longest cards, or export Anki TSV instead.',
+      });
+      return;
+    }
+    const trimNotice = truncated
+      ? `Trimmed to fit share link: ${includedCards} of ${shareableCards} cards are in this link (limit 300 cards / 24,000 characters). Split the deck to share the rest.`
+      : null;
     const link = buildSquadShareLink(payload);
     const text = `Study "${deck.title}" with me on RecallDeck — ${includedCards} cards`;
     let outcome: 'shared' | 'copied' | 'cancelled' | 'failed' = 'failed';
@@ -300,6 +342,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
       }
     }
     if (outcome === 'cancelled') return;
+    if (trimNotice) setSquadShareNotice({ deckId: deck.id, tone: 'warn', text: trimNotice });
     if (outcome === 'failed') {
       setSquadLinkFallback({ deckId: deck.id, link });
       showToast('Copy the Squad Share Link below to send it to your squad.');
@@ -307,7 +350,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
     }
     setSquadLinkFallback(null);
     showToast(
-      `${outcome === 'shared' ? 'Shared' : 'Copied'} Squad Share Link for "${deck.title}" (${includedCards} cards${truncated ? ', link capped' : ''})`,
+      trimNotice ?? `${outcome === 'shared' ? 'Shared' : 'Copied'} Squad Share Link for "${deck.title}" (${includedCards} cards${truncated ? ', link capped' : ''})`,
     );
   };
 
@@ -500,8 +543,25 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
           </div>
         )}
 
-        {/* Active Study Session view */}
-        {activeDeck ? (
+        {/* Practice test view */}
+        {practiceDeck && !activeDeck ? (
+          <PracticeTest
+            deck={practiceDeck}
+            onApplyMisses={(deckId, missed) => {
+              let updated = 0;
+              setDecks((prev) =>
+                prev.map((d) => {
+                  if (d.id !== deckId) return d;
+                  const res = applyMissesToFsrs(d, missed);
+                  updated = res.updated;
+                  return res.deck;
+                }),
+              );
+              return updated;
+            }}
+            onExit={() => setPracticeDeckId(null)}
+          />
+        ) : activeDeck ? (
           <StudySession
             deck={activeDeck}
             hasPaidPass={hasPaidPass}
@@ -741,6 +801,20 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                             </button>
                           </div>
 
+                          {squadShareNotice?.deckId === deck.id && (
+                            <p
+                              role={squadShareNotice.tone === 'error' ? 'alert' : 'status'}
+                              data-testid={`squad-share-notice-${deck.id}`}
+                              className={`rounded-xl border p-2 text-xs font-semibold ${
+                                squadShareNotice.tone === 'error'
+                                  ? 'border-rose-200 bg-rose-50 text-rose-800'
+                                  : 'border-amber-200 bg-amber-50 text-amber-900'
+                              }`}
+                            >
+                              {squadShareNotice.text}
+                            </p>
+                          )}
+
                           {squadLinkFallback?.deckId === deck.id && (
                             <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-2 space-y-1">
                               <label
@@ -758,6 +832,27 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                               />
                             </div>
                           )}
+
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setPracticeDeckId(deck.id)}
+                              data-testid={`practice-deck-${deck.id}`}
+                              className="min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50 px-2 text-xs font-bold text-indigo-800"
+                            >
+                              <ClipboardCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                              Practice Test
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadCramSheet(deck)}
+                              data-testid={`cram-sheet-${deck.id}`}
+                              className="min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2 text-xs font-bold text-slate-700"
+                            >
+                              <FileText className="w-3.5 h-3.5" aria-hidden="true" />
+                              Cram Sheet
+                            </button>
+                          </div>
 
                           {/* Quick Pi utility row */}
                           <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-slate-100">
@@ -814,6 +909,7 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
 
             {/* TAB 2: ONE-TAP NOTES-TO-DECK GENERATOR */}
             {tab === 'create' && (
+              <>
               <form onSubmit={handleCreateDeck} className="space-y-4">
                 <section className="rounded-3xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
                   <div>
@@ -913,6 +1009,15 @@ export function DashboardApp({ session, onSignOut }: DashboardAppProps) {
                   </section>
                 )}
               </form>
+              <DeckImportPanel
+                onImport={(title, subject, cards) => {
+                  const deck = importedCardsToDeck(title, subject, cards, '@' + session.username);
+                  setDecks((prev) => [deck, ...prev]);
+                  setTab('decks');
+                  showToast('Imported "' + deck.title + '" with ' + deck.cards.length + ' cards.');
+                }}
+              />
+              </>
             )}
 
             {/* TAB 3: PI UTILITY HUB (PASSES, CERTIFICATES, STUDY SQUAD) */}
